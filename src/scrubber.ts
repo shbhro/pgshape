@@ -3,7 +3,7 @@ import {
   type AttributeStats,
   type McvTokenMapHint,
   type RawPgStatRow,
-} from './schema';
+} from './schema.js';
 
 export const SENSITIVE_COLUMN_DENY_REGEX = /(ssn|pin|age|dob|score|zip)/i;
 

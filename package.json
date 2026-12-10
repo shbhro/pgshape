@@ -1,24 +1,36 @@
 {
-  "name": "pgshape-spike",
+  "name": "pgshape",
   "version": "0.1.0",
   "author": "Muza",
+  "license": "Apache-2.0",
   "private": true,
   "type": "module",
-  "description": "PGShape Week-1 Gate-1 Accuracy Benchmark: Zero-PII Postgres statistics scrubber, shadow hydrator, 4-rule AST parameterizer, and HypoPG verifier.",
+  "description": "Zero-PII production-scale PostgreSQL query-plan & HypoPG regression verification in CI and MCP.",
+  "bin": {
+    "pgshape": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "docker",
+    "action.yml",
+    "LICENSE",
+    "README.md"
+  ],
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "cli": "tsx src/cli.ts"
   },
   "dependencies": {
     "pg": "^8.13.1",
-    "pgsql-ast-parser": "^12.0.1"
+    "pgsql-ast-parser": "^12.0.1",
+    "typescript": "^5.7.2"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "@types/pg": "^8.11.10",
     "tsx": "^4.19.2",
-    "typescript": "^5.7.2",
     "vitest": "^3.0.5"
   }
 }

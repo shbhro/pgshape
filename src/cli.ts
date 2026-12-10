@@ -1,15 +1,16 @@
+#!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs';
 import { Client } from 'pg';
-import { formatScorecardMarkdown, runBenchmark } from './benchmark';
-import { collectPgShape } from './collector';
-import { diffPrAgainstMain } from './diff';
-import { explainDualPass } from './explainer';
-import { extractQueriesFromSource, type ExtractedQuery } from './extractor';
-import { collectBaseAndPrQueriesFromGit, upsertStickyPrComment } from './git_diff';
-import { hydrateShadow } from './hydrator';
-import { runMcpStdioServer } from './mcp';
-import { formatPrCommentMarkdown } from './reporter';
-import type { PgShapeV1 } from './schema';
+import { formatScorecardMarkdown, runBenchmark } from './benchmark.js';
+import { collectPgShape } from './collector.js';
+import { diffPrAgainstMain } from './diff.js';
+import { explainDualPass } from './explainer.js';
+import { extractQueriesFromSource, type ExtractedQuery } from './extractor.js';
+import { collectBaseAndPrQueriesFromGit, upsertStickyPrComment } from './git_diff.js';
+import { hydrateShadow } from './hydrator.js';
+import { runMcpStdioServer } from './mcp.js';
+import { formatPrCommentMarkdown } from './reporter.js';
+import type { PgShapeV1 } from './schema.js';
 
 function parseFlags(args: string[]): Record<string, string | boolean> {
   const flags: Record<string, string | boolean> = {};

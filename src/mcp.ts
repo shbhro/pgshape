@@ -1,8 +1,8 @@
 import * as readline from 'node:readline';
-import type { PgQueryClient } from './collector';
-import { explainDualPass } from './explainer';
-import type { PgShapeV1 } from './schema';
-import { findBestVerifiedIndex } from './synthesizer';
+import type { PgQueryClient } from './collector.js';
+import { explainDualPass } from './explainer.js';
+import type { PgShapeV1 } from './schema.js';
+import { findBestVerifiedIndex } from './synthesizer.js';
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';

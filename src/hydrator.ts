@@ -1,5 +1,5 @@
-import type { PgQueryClient } from './collector';
-import type { AttributeStats, PgShapeV1, RelationStats } from './schema';
+import type { PgQueryClient } from './collector.js';
+import type { AttributeStats, PgShapeV1, RelationStats } from './schema.js';
 
 export interface PgNoticeMessage {
   severity?: string;

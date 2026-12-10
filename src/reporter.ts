@@ -1,4 +1,4 @@
-import type { PrDiffReport, QueryRegressionFinding } from './diff';
+import type { PrDiffReport, QueryRegressionFinding } from './diff.js';
 
 export const PR_COMMENT_MARKER = '<!-- pgshape-pr-comment -->';
 

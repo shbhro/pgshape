@@ -1,16 +1,16 @@
-import type { PgQueryClient } from './collector';
+import type { PgQueryClient } from './collector.js';
 import {
   explainDualPass,
   type CanonicalScanClass,
   type ExplainPlanSummary,
-} from './explainer';
-import type { ExtractedQuery, SqlSourceKind } from './extractor';
-import type { ConfidenceBadge } from './parameterizer';
-import type { PgShapeV1, RelationStats } from './schema';
+} from './explainer.js';
+import type { ExtractedQuery, SqlSourceKind } from './extractor.js';
+import type { ConfidenceBadge } from './parameterizer.js';
+import type { PgShapeV1, RelationStats } from './schema.js';
 import {
   findBestVerifiedIndex,
   type VerifiedIndexSuggestion,
-} from './synthesizer';
+} from './synthesizer.js';
 
 export type RegressionSeverity = 'CRITICAL' | 'WARNING' | 'INFO' | 'OK';
 

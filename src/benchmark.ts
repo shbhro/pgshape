@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { Client } from 'pg';
-import { collectPgShape, type PgQueryClient } from './collector';
+import { collectPgShape, type PgQueryClient } from './collector.js';
 import {
   explainDualPass,
   extractPlanSummary,
@@ -8,10 +8,10 @@ import {
   type CanonicalJoinClass,
   type CanonicalScanClass,
   type ExplainPlanSummary,
-} from './explainer';
-import { hydrateShadow, type HydrationReport } from './hydrator';
-import { computeConfidence, type ConfidenceBadge } from './parameterizer';
-import type { PgShapeV1 } from './schema';
+} from './explainer.js';
+import { hydrateShadow, type HydrationReport } from './hydrator.js';
+import { computeConfidence, type ConfidenceBadge } from './parameterizer.js';
+import type { PgShapeV1 } from './schema.js';
 
 export type QueryCategory = 'A' | 'B' | 'C' | 'D' | 'E';
 

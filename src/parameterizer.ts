@@ -6,7 +6,7 @@ import {
   type SelectStatement,
   type Statement,
 } from 'pgsql-ast-parser';
-import type { AttributeStats, PgShapeV1, RelationStats } from './schema';
+import type { AttributeStats, PgShapeV1, RelationStats } from './schema.js';
 
 export type ConfidenceBadge = 'HIGH' | 'MEDIUM' | 'LOW';
 

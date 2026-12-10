@@ -9,8 +9,8 @@ import {
   type PlannerGucs,
   type RawPgStatRow,
   type RelationStats,
-} from './schema';
-import { scrubAttribute } from './scrubber';
+} from './schema.js';
+import { scrubAttribute } from './scrubber.js';
 
 export interface PgQueryClient {
   query<T = Record<string, unknown>>(text: string, values?: unknown[]): Promise<{ rows: T[] }>;

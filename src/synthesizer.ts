@@ -5,13 +5,13 @@ import {
   type SelectFromStatement,
   type Statement,
 } from 'pgsql-ast-parser';
-import type { PgQueryClient } from './collector';
+import type { PgQueryClient } from './collector.js';
 import {
   verifyHypoPgFix,
   type ExplainOptions,
   type HypoPgFixResult,
-} from './explainer';
-import type { PgShapeV1, RelationStats } from './schema';
+} from './explainer.js';
+import type { PgShapeV1, RelationStats } from './schema.js';
 
 export interface IndexCandidate {
   schema: string;

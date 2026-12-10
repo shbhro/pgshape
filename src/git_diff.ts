@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { extractQueriesFromSource, type ExtractedQuery } from './extractor';
-import { PR_COMMENT_MARKER } from './reporter';
-import type { PgShapeV1 } from './schema';
+import { extractQueriesFromSource, type ExtractedQuery } from './extractor.js';
+import { PR_COMMENT_MARKER } from './reporter.js';
+import type { PgShapeV1 } from './schema.js';
 
 export interface GitDiffCollectOptions {
   cwd?: string;

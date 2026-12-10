@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import ts from 'typescript';
-import type { AttributeStats, PgShapeV1, RelationStats } from './schema';
+import type { AttributeStats, PgShapeV1, RelationStats } from './schema.js';
 
 export type SqlSourceKind = 'raw_sql' | 'prisma' | 'drizzle';
 

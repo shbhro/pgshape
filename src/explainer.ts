@@ -1,6 +1,6 @@
-import type { PgQueryClient } from './collector';
-import { parameterizeQuery, type ParameterizedQuery } from './parameterizer';
-import { PLANNER_GUC_KEYS, type PgShapeV1 } from './schema';
+import type { PgQueryClient } from './collector.js';
+import { parameterizeQuery, type ParameterizedQuery } from './parameterizer.js';
+import { PLANNER_GUC_KEYS, type PgShapeV1 } from './schema.js';
 
 export type CanonicalScanClass = 'SEQ_SCAN' | 'INDEX_SCAN' | 'INDEX_ONLY_SCAN';
 export type CanonicalJoinClass = 'NESTED_LOOP' | 'HASH_JOIN' | 'MERGE_JOIN' | null;
