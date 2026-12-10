@@ -1,0 +1,154 @@
+name: 'PGShape Query Plan Check'
+description: 'Zero-PII production-scale PostgreSQL query-plan & HypoPG regression verification on every Pull Request.'
+author: 'Muza'
+
+branding:
+  icon: 'database'
+  color: 'blue'
+
+inputs:
+  pgshape-file:
+    description: 'Path to the scrubbed Zero-PII .pgshape v1 JSON file.'
+    required: true
+  schema-file:
+    description: 'Path to the PostgreSQL schema DDL file (e.g. db/schema.sql).'
+    required: true
+  pg-major:
+    description: 'PostgreSQL major version matching production (16, 17, or 18).'
+    required: false
+    default: '18'
+  shadow-image:
+    description: 'Optional prebuilt shadow Docker image (e.g. ghcr.io/<owner>/pgshape-shadow:18). If omitted, builds locally from docker/Dockerfile.shadow.'
+    required: false
+    default: ''
+  base-ref:
+    description: 'Base git ref for PR diff comparison.'
+    required: false
+    default: 'origin/main'
+  head-ref:
+    description: 'Head git ref for PR diff comparison.'
+    required: false
+    default: 'HEAD'
+  working-directory:
+    description: 'Directory of the git repository being checked.'
+    required: false
+    default: '.'
+  fail-on-critical:
+    description: 'Fail the workflow step if a CRITICAL production-scale Seq Scan regression is found.'
+    required: false
+    default: 'true'
+  post-comment:
+    description: 'Upsert a sticky PR comment with physical plan facts and HypoPG-verified DDL.'
+    required: false
+    default: 'true'
+  github-token:
+    description: 'GitHub token used to upsert the sticky PR comment.'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  report-json:
+    description: 'Path to the generated JSON diff report.'
+    value: ${{ steps.run-check.outputs.report_json }}
+  comment-markdown:
+    description: 'Path to the generated PR comment markdown file.'
+    value: ${{ steps.run-check.outputs.comment_md }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js 24
+      uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+
+    - name: Build PGShape CLI
+      shell: bash
+      run: |
+        npm ci --prefix "${{ github.action_path }}"
+        npm run build --prefix "${{ github.action_path }}"
+
+    - name: Prepare and start 0-row Shadow PostgreSQL container
+      shell: bash
+      run: |
+        IMAGE="${{ inputs.shadow-image }}"
+        if [ -z "$IMAGE" ]; then
+          IMAGE="pgshape-shadow-local:${{ inputs.pg-major }}"
+          docker build \
+            -f "${{ github.action_path }}/docker/Dockerfile.shadow" \
+            --build-arg "PG_MAJOR=${{ inputs.pg-major }}" \
+            --build-arg "HYPOPG_VERSION=1.4.6" \
+            -t "$IMAGE" \
+            "${{ github.action_path }}/docker"
+        else
+          docker pull "$IMAGE"
+        fi
+
+        docker rm -f pgshape-action-shadow >/dev/null 2>&1 || true
+        docker run -d \
+          --name pgshape-action-shadow \
+          --shm-size=512mb \
+          -e POSTGRES_USER=postgres \
+          -e POSTGRES_PASSWORD=postgres \
+          -e POSTGRES_DB=pgshape_shadow \
+          -p 127.0.0.1:54329:5432 \
+          "$IMAGE"
+
+        for i in $(seq 1 30); do
+          if docker exec pgshape-action-shadow pg_isready -h 127.0.0.1 -U postgres -d pgshape_shadow >/dev/null 2>&1; then
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "Shadow Postgres container failed to become ready in 30s" >&2
+        docker logs pgshape-action-shadow >&2
+        exit 1
+
+    - name: Hydrate 0-row Shadow DB and run PR query-plan check
+      id: run-check
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        SHADOW_URL="postgresql://postgres:postgres@127.0.0.1:54329/pgshape_shadow"
+        COMMENT_OUT="${RUNNER_TEMP}/pgshape-pr-comment.md"
+        JSON_OUT="${RUNNER_TEMP}/pgshape-diff.json"
+
+        echo "report_json=${JSON_OUT}" >> "$GITHUB_OUTPUT"
+        echo "comment_md=${COMMENT_OUT}" >> "$GITHUB_OUTPUT"
+
+        node "${{ github.action_path }}/dist/cli.js" hydrate \
+          --url "$SHADOW_URL" \
+          --schema "${{ inputs.schema-file }}" \
+          --shape "${{ inputs.pgshape-file }}" \
+          --verify-hook
+
+        FLAGS=(
+          --url "$SHADOW_URL"
+          --shape "${{ inputs.pgshape-file }}"
+          --base-ref "${{ inputs.base-ref }}"
+          --head-ref "${{ inputs.head-ref }}"
+          --cwd "${{ inputs.working-directory }}"
+          --comment-out "$COMMENT_OUT"
+          --json-out "$JSON_OUT"
+        )
+        if [ "${{ inputs.fail-on-critical }}" = "true" ]; then
+          FLAGS+=(--fail-on-critical)
+        fi
+        if [ "${{ inputs.post-comment }}" = "true" ] && [ -n "${GITHUB_PR_NUMBER:-}" ]; then
+          FLAGS+=(--post-comment)
+        fi
+
+        set +e
+        node "${{ github.action_path }}/dist/cli.js" pr-check "${FLAGS[@]}"
+        CHECK_EXIT=$?
+        set -e
+
+        if [ -f "$COMMENT_OUT" ]; then
+          cat "$COMMENT_OUT" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        docker rm -f pgshape-action-shadow >/dev/null 2>&1 || true
+        exit $CHECK_EXIT

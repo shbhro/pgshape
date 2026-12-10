@@ -1,0 +1,140 @@
+name: Week-3 Composite Action End-to-End Verification
+
+on:
+  push:
+    branches: [main, feat/week3-action-and-packaging]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  action-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install, test, typecheck, and build CLI
+        run: |
+          npm ci
+          npm test
+          npm run typecheck
+          npm run build
+
+      - name: Seed 550K-row Truth PG 18 DB and collect Zero-PII .pgshape
+        run: |
+          docker run -d \
+            --name pgshape-e2e-truth \
+            --shm-size=1gb \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=pgshape_bench \
+            -p 127.0.0.1:54328:5432 \
+            postgres:18-bookworm \
+            -c random_page_cost=1.1 \
+            -c effective_cache_size=4GB \
+            -c work_mem=16MB \
+            -c shared_buffers=512MB \
+            -c max_wal_size=2GB
+
+          for i in $(seq 1 30); do
+            if docker exec pgshape-e2e-truth pg_isready -h 127.0.0.1 -U postgres -d pgshape_bench >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          docker exec -i pgshape-e2e-truth psql -U postgres -d pgshape_bench -v ON_ERROR_STOP=1 < bench/schema.sql
+          docker exec -i pgshape-e2e-truth psql -U postgres -d pgshape_bench -v ON_ERROR_STOP=1 -v scale=0.1 < bench/seed.sql
+
+          node dist/cli.js collect \
+            --url "postgresql://postgres:postgres@127.0.0.1:54328/pgshape_bench" \
+            --out "${RUNNER_TEMP}/prod.pgshape"
+
+          docker rm -f pgshape-e2e-truth
+
+      - name: Create realistic temporary PR git repository (indexed base -> regressed PR)
+        run: |
+          PR_REPO="${RUNNER_TEMP}/sample-saas-repo"
+          rm -rf "$PR_REPO"
+          mkdir -p "$PR_REPO/src"
+          cd "$PR_REPO"
+          git init -b main
+          git config user.name "Muza"
+          git config user.email "test@example.com"
+
+          cat <<'EOF' > src/orders.repo.ts
+          export async function listOrders(orgId: number) {
+            return prisma.order.findMany({
+              where: { orgId, status: 'pending' },
+              orderBy: { createdAt: 'desc' },
+              take: 20,
+            });
+          }
+          EOF
+          git add .
+          git commit -m "chore: initial indexed orders query"
+
+          git checkout -b feat/order-lookup
+          cat <<'EOF' > src/orders.repo.ts
+          import { desc, eq } from 'drizzle-orm';
+
+          export async function findOrderByNumber(orderNumber: string) {
+            return prisma.order.findFirst({
+              where: { orderNumber },
+            });
+          }
+
+          export async function listActorAuditLogs(actorId: number) {
+            return db
+              .select({ id: auditLogs.id, action: auditLogs.action })
+              .from(auditLogs)
+              .where(eq(auditLogs.actorId, actorId))
+              .orderBy(desc(auditLogs.createdAt))
+              .limit(20);
+          }
+          EOF
+          git add .
+          git commit -m "feat: add unindexed order_number and actor audit_logs queries"
+
+      - name: Run local composite action (uses ./ action.yml)
+        id: pgshape
+        uses: ./
+        with:
+          pgshape-file: ${{ runner.temp }}/prod.pgshape
+          schema-file: bench/schema.sql
+          pg-major: '18'
+          base-ref: main
+          head-ref: HEAD
+          working-directory: ${{ runner.temp }}/sample-saas-repo
+          fail-on-critical: 'false'
+          post-comment: 'false'
+
+      - name: Assert composite action report and HypoPG fixes
+        run: |
+          node -e '
+            const fs = require("fs");
+            const report = JSON.parse(fs.readFileSync(process.env.REPORT_JSON, "utf8"));
+            const md = fs.readFileSync(process.env.COMMENT_MD, "utf8");
+            if (report.totalQueries !== 2) throw new Error("Expected 2 PR queries, got " + report.totalQueries);
+            if (!report.shouldFailCheck) throw new Error("Expected shouldFailCheck=true");
+            const verified = report.findings.filter(f => f.severity === "CRITICAL" && f.verifiedFix);
+            if (verified.length !== 2) throw new Error("Expected 2 HypoPG-verified CRITICAL fixes, got " + verified.length);
+            if (!md.includes("<!-- pgshape-pr-comment -->")) throw new Error("Missing sticky comment marker");
+            if (!md.includes("CREATE INDEX CONCURRENTLY")) throw new Error("Missing CREATE INDEX CONCURRENTLY DDL");
+            console.log("WEEK3_ACTION_E2E_PASSED", verified.map(f => ({
+              file: f.file,
+              ddl: f.verifiedFix.candidate.ddl,
+              dropPct: f.verifiedFix.result.costReductionPct.toFixed(2)
+            })));
+          '
+        env:
+          REPORT_JSON: ${{ steps.pgshape.outputs.report-json }}
+          COMMENT_MD: ${{ steps.pgshape.outputs.comment-markdown }}
