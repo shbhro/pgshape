@@ -1,0 +1,8 @@
+node_modules/
+dist/
+bench_report.json
+*.pgshape
+summary.md
+.env
+.env.*
+coverage/
