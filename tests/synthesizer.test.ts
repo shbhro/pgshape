@@ -274,3 +274,182 @@ describe('Week-2 Module 2: Automatic HypoPG Index Candidate Synthesizer', () => 
     expect(winner!.result.hypopgSizeBytes).toBe(22000000);
   });
 });
+
+const QUOTED_SHAPE: PgShapeV1 = {
+  version: '1.0',
+  captured_at: '2026-12-10T00:00:00Z',
+  pg_major_version: 18,
+  pg_server_version: '18.1',
+  planner_gucs: SAMPLE_GUCS,
+  warnings: [],
+  relations: [
+    ...FIXTURE_SHAPE.relations,
+    {
+      schemaname: 'public',
+      relname: 'OrderItem',
+      relpages: 14000,
+      reltuples: 800000,
+      relallvisible: 14000,
+      rls_enabled: false,
+      rls_blocked_stats: false,
+      extended_stats_present: [],
+      indexes: [
+        {
+          indexname: 'idx_orderitem_org_created',
+          relpages: 3000,
+          reltuples: 800000,
+          relallvisible: 0,
+          indisunique: false,
+          indisprimary: false,
+          indexdef:
+            'CREATE INDEX idx_orderitem_org_created ON public."OrderItem" USING btree ("orgId", "createdAt" DESC)',
+        },
+      ],
+      attributes: [
+        {
+          attname: 'orderNumber',
+          data_type: 'character varying(32)',
+          udt_name: 'varchar',
+          typtype: 'b',
+          atttypmod: 36,
+          scrub_tier: 'tier2_synthetic',
+          null_frac: 0,
+          avg_width: 16,
+          n_distinct: -1,
+          most_common_vals: null,
+          most_common_freqs: null,
+          histogram_bounds: null,
+          correlation: 0.01,
+          mcv_token_map_hint: { hot_top1: null, cold_synthetic: null, top1_freq: 0 },
+        },
+        {
+          attname: 'orgId',
+          data_type: 'bigint',
+          udt_name: 'int8',
+          typtype: 'b',
+          atttypmod: -1,
+          scrub_tier: 'tier2_synthetic',
+          null_frac: 0,
+          avg_width: 8,
+          n_distinct: 500,
+          most_common_vals: null,
+          most_common_freqs: null,
+          histogram_bounds: null,
+          correlation: 0.4,
+          mcv_token_map_hint: { hot_top1: null, cold_synthetic: null, top1_freq: 0 },
+        },
+        {
+          attname: 'createdAt',
+          data_type: 'timestamp with time zone',
+          udt_name: 'timestamptz',
+          typtype: 'b',
+          atttypmod: -1,
+          scrub_tier: 'tier1_coarsened',
+          null_frac: 0,
+          avg_width: 8,
+          n_distinct: 8200,
+          most_common_vals: null,
+          most_common_freqs: null,
+          histogram_bounds: null,
+          correlation: 0.01,
+          mcv_token_map_hint: { hot_top1: null, cold_synthetic: null, top1_freq: 0 },
+        },
+      ],
+    },
+    {
+      schemaname: 'public',
+      relname: 'User',
+      relpages: 5000,
+      reltuples: 250000,
+      relallvisible: 5000,
+      rls_enabled: false,
+      rls_blocked_stats: false,
+      extended_stats_present: [],
+      indexes: [],
+      attributes: [
+        {
+          attname: 'user',
+          data_type: 'text',
+          udt_name: 'text',
+          typtype: 'b',
+          atttypmod: -1,
+          scrub_tier: 'tier2_synthetic',
+          null_frac: 0,
+          avg_width: 16,
+          n_distinct: -1,
+          most_common_vals: null,
+          most_common_freqs: null,
+          histogram_bounds: null,
+          correlation: 0.01,
+          mcv_token_map_hint: { hot_top1: null, cold_synthetic: null, top1_freq: 0 },
+        },
+      ],
+    },
+  ],
+};
+
+describe('Week-4 Task 3: Quoted Identifier Synthesis, Deduplication & UPDATE/DELETE Support', () => {
+  it('5. quotes PascalCase/camelCase and reserved identifiers in DDL while keeping idxName lowercase alphanumeric', () => {
+    const cands = synthesizeIndexCandidates(
+      `SELECT * FROM "OrderItem" WHERE "orderNumber" = 'ORD-1' ORDER BY "createdAt" DESC LIMIT 20`,
+      QUOTED_SHAPE
+    );
+
+    const composite = cands.find(
+      (c) => c.columns.length === 2 && c.columns[0] === 'orderNumber' && c.columns[1] === 'createdAt DESC'
+    );
+    expect(composite).toBeDefined();
+    expect(composite!.ddl).toBe(
+      `CREATE INDEX CONCURRENTLY idx_pgshape_orderitem_ordernumber_createdat_desc ON public."OrderItem" ("orderNumber", "createdAt" DESC)`
+    );
+    expect(composite!.hypopgDdl).toBe(
+      `CREATE INDEX ON public."OrderItem" ("orderNumber", "createdAt" DESC)`
+    );
+
+    const userCands = synthesizeIndexCandidates(
+      `SELECT * FROM "User" WHERE "user" = 'alice'`,
+      QUOTED_SHAPE
+    );
+    expect(userCands).toHaveLength(1);
+    expect(userCands[0].ddl).toBe(
+      `CREATE INDEX CONCURRENTLY idx_pgshape_user_user ON public."User" ("user")`
+    );
+  });
+
+  it('6. deduplicates against existing quoted pg_get_indexdef indexes cleanly', () => {
+    const cands = synthesizeIndexCandidates(
+      `SELECT * FROM "OrderItem" WHERE "orgId" = 42 ORDER BY "createdAt" DESC LIMIT 20`,
+      QUOTED_SHAPE
+    );
+
+    expect(
+      cands.some(
+        (c) => c.hypopgDdl === `CREATE INDEX ON public."OrderItem" ("orgId", "createdAt" DESC)`
+      )
+    ).toBe(false);
+    expect(
+      cands.some((c) => c.columns.length >= 1 && c.columns[0].toLowerCase() === 'orgid')
+    ).toBe(false);
+  });
+
+  it('7. synthesizes index candidates for UPDATE and DELETE statements', () => {
+    const updCands = synthesizeIndexCandidates(
+      `UPDATE "OrderItem" SET "orderNumber" = "orderNumber" WHERE "orderNumber" = 'ORD-1'`,
+      QUOTED_SHAPE
+    );
+    expect(updCands).toHaveLength(1);
+    expect(updCands[0].ddl).toBe(
+      `CREATE INDEX CONCURRENTLY idx_pgshape_orderitem_ordernumber ON public."OrderItem" ("orderNumber")`
+    );
+    expect(updCands[0].hypopgDdl).toBe(
+      `CREATE INDEX ON public."OrderItem" ("orderNumber")`
+    );
+
+    const delCands = synthesizeIndexCandidates(
+      `DELETE FROM orders WHERE order_number = 'ORD-1' AND total_cents > 500`,
+      QUOTED_SHAPE
+    );
+    expect(delCands.some((c) => c.hypopgDdl === 'CREATE INDEX ON public.orders (order_number, total_cents)')).toBe(true);
+    expect(delCands.some((c) => c.hypopgDdl === 'CREATE INDEX ON public.orders (order_number)')).toBe(true);
+  });
+});

@@ -11,6 +11,7 @@ import {
   type ExplainOptions,
   type HypoPgFixResult,
 } from './explainer.js';
+import { formatSqlIdent } from './extractor.js';
 import type { PgShapeV1, RelationStats } from './schema.js';
 
 export interface IndexCandidate {
@@ -52,12 +53,14 @@ function parseLeadingIndexCols(indexdef?: string): string[] {
   if (!match) return [];
   return match[1]
     .split(',')
-    .map((part) => part.trim().toLowerCase().replace(/\s+/g, ' '))
+    .map((part) => part.replace(/"/g, '').trim().toLowerCase().replace(/\s+/g, ' '))
     .filter(Boolean);
 }
 
 function isAlreadyCoveredByIndex(rel: RelationStats, candidateCols: string[]): boolean {
-  const normalizedCand = candidateCols.map((c) => c.toLowerCase().replace(/\s+/g, ' '));
+  const normalizedCand = candidateCols.map((c) =>
+    c.replace(/"/g, '').trim().toLowerCase().replace(/\s+/g, ' ')
+  );
   const candBare = normalizedCand.map((c) => c.replace(/\s+(?:asc|desc)$/, ''));
 
   for (const idx of rel.indexes) {
@@ -89,18 +92,20 @@ function resolveRef(
   if (expr.type !== 'ref' || expr.name === '*') {
     return null;
   }
-  const col = String(expr.name).toLowerCase();
+  const colLower = String(expr.name).toLowerCase();
   if (expr.table?.name) {
     const tbl = aliasToTable.get(expr.table.name.toLowerCase()) ?? expr.table.name.toLowerCase();
     const rel = relLookup.get(tbl);
-    if (rel && rel.attributes.some((a) => a.attname.toLowerCase() === col)) {
-      return { relation: rel, col };
+    const attr = rel?.attributes.find((a) => a.attname.toLowerCase() === colLower);
+    if (rel && attr) {
+      return { relation: rel, col: attr.attname };
     }
   }
   for (const tbl of referencedTables) {
     const rel = relLookup.get(tbl);
-    if (rel && rel.attributes.some((a) => a.attname.toLowerCase() === col)) {
-      return { relation: rel, col };
+    const attr = rel?.attributes.find((a) => a.attname.toLowerCase() === colLower);
+    if (rel && attr) {
+      return { relation: rel, col: attr.attname };
     }
   }
   return null;
@@ -213,7 +218,49 @@ function collectStatementNeeds(
         }
       }
     }
+    return;
   }
+
+  if (stmt.type === 'update') {
+    const aliasToTable = new Map<string, string>();
+    const referencedTables = new Set<string>();
+    const tbl = stmt.table.name.toLowerCase();
+    referencedTables.add(tbl);
+    aliasToTable.set(tbl, tbl);
+    if (stmt.table.alias) {
+      aliasToTable.set(stmt.table.alias.toLowerCase(), tbl);
+    }
+    if (stmt.from) {
+      collectFromTables([stmt.from], aliasToTable, referencedTables);
+    }
+    if (stmt.where) {
+      collectPredicateNeeds(stmt.where, aliasToTable, referencedTables, relLookup, needsMap);
+    }
+    return;
+  }
+
+  if (stmt.type === 'delete') {
+    const aliasToTable = new Map<string, string>();
+    const referencedTables = new Set<string>();
+    const tbl = stmt.from.name.toLowerCase();
+    referencedTables.add(tbl);
+    aliasToTable.set(tbl, tbl);
+    if (stmt.from.alias) {
+      aliasToTable.set(stmt.from.alias.toLowerCase(), tbl);
+    }
+    if (stmt.where) {
+      collectPredicateNeeds(stmt.where, aliasToTable, referencedTables, relLookup, needsMap);
+    }
+  }
+}
+
+function formatIndexColumnSpec(spec: string): string {
+  const dirMatch = /^(.*?)\s+(ASC|DESC)$/i.exec(spec.trim());
+  if (dirMatch) {
+    const colName = dirMatch[1].replace(/^"|"$/g, '');
+    return `${formatSqlIdent(colName)} ${dirMatch[2].toUpperCase()}`;
+  }
+  return formatSqlIdent(spec.trim().replace(/^"|"$/g, ''));
 }
 
 function makeCandidate(
@@ -221,17 +268,19 @@ function makeCandidate(
   columns: string[],
   rationale: string
 ): IndexCandidate {
+  const safeRel = rel.relname.toLowerCase().replace(/[^a-z0-9_]/g, '');
   const safeSlug = columns
     .map((c) => c.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, ''))
     .join('_');
-  const idxName = `idx_pgshape_${rel.relname}_${safeSlug}`.slice(0, 63);
-  const colList = columns.join(', ');
+  const idxName = `idx_pgshape_${safeRel}_${safeSlug}`.slice(0, 63);
+  const targetTable = `${formatSqlIdent(rel.schemaname)}.${formatSqlIdent(rel.relname)}`;
+  const colList = columns.map(formatIndexColumnSpec).join(', ');
   return {
     schema: rel.schemaname,
     table: rel.relname,
     columns,
-    ddl: `CREATE INDEX CONCURRENTLY ${idxName} ON ${rel.schemaname}.${rel.relname} (${colList})`,
-    hypopgDdl: `CREATE INDEX ON ${rel.schemaname}.${rel.relname} (${colList})`,
+    ddl: `CREATE INDEX CONCURRENTLY ${idxName} ON ${targetTable} (${colList})`,
+    hypopgDdl: `CREATE INDEX ON ${targetTable} (${colList})`,
     rationale,
   };
 }
