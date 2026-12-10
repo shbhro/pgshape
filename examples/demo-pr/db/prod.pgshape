@@ -1,0 +1,187 @@
+{
+  "version": "1.0",
+  "captured_at": "2026-12-10T00:00:00.000Z",
+  "pg_major_version": 18,
+  "pg_server_version": "18.1",
+  "planner_gucs": {
+    "random_page_cost": "1.1",
+    "seq_page_cost": "1",
+    "effective_cache_size": "4GB",
+    "work_mem": "16MB",
+    "cpu_tuple_cost": "0.01",
+    "cpu_index_tuple_cost": "0.005",
+    "cpu_operator_cost": "0.0025",
+    "max_parallel_workers_per_gather": "2",
+    "parallel_tuple_cost": "0.1",
+    "parallel_setup_cost": "1000",
+    "default_statistics_target": "100",
+    "jit": "off"
+  },
+  "warnings": [],
+  "relations": [
+    {
+      "schemaname": "public",
+      "relname": "orders",
+      "relkind": "r",
+      "relpages": 31889,
+      "reltuples": 1500000,
+      "relallvisible": 31889,
+      "rls_enabled": false,
+      "rls_blocked_stats": false,
+      "extended_stats_present": [],
+      "indexes": [
+        {
+          "indexname": "orders_pkey",
+          "relpages": 4120,
+          "reltuples": 1500000,
+          "relallvisible": 0,
+          "indisunique": true,
+          "indisprimary": true,
+          "indexdef": "CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)"
+        },
+        {
+          "indexname": "idx_orders_org_created",
+          "relpages": 5840,
+          "reltuples": 1500000,
+          "relallvisible": 0,
+          "indisunique": false,
+          "indisprimary": false,
+          "indexdef": "CREATE INDEX idx_orders_org_created ON public.orders USING btree (org_id, created_at DESC)"
+        }
+      ],
+      "attributes": [
+        {
+          "attname": "id",
+          "data_type": "bigint",
+          "udt_name": "int8",
+          "typtype": "b",
+          "atttypmod": -1,
+          "scrub_tier": "tier2_synthetic",
+          "null_frac": 0,
+          "avg_width": 8,
+          "n_distinct": -1,
+          "most_common_vals": null,
+          "most_common_freqs": null,
+          "histogram_bounds": ["2000001", "2000002", "2000003", "2000004", "2000005"],
+          "correlation": 1,
+          "mcv_token_map_hint": {
+            "hot_top1": null,
+            "cold_synthetic": "9000001",
+            "top1_freq": 0
+          }
+        },
+        {
+          "attname": "org_id",
+          "data_type": "bigint",
+          "udt_name": "int8",
+          "typtype": "b",
+          "atttypmod": -1,
+          "scrub_tier": "tier2_synthetic",
+          "null_frac": 0,
+          "avg_width": 8,
+          "n_distinct": 500,
+          "most_common_vals": ["1000001", "1000002", "1000003"],
+          "most_common_freqs": [0.35, 0.08, 0.04],
+          "histogram_bounds": ["2000001", "2000002", "2000003", "2000004"],
+          "correlation": 0.42,
+          "mcv_token_map_hint": {
+            "hot_top1": "1000001",
+            "cold_synthetic": "9000001",
+            "top1_freq": 0.35
+          }
+        },
+        {
+          "attname": "order_number",
+          "data_type": "character varying(32)",
+          "udt_name": "varchar",
+          "typtype": "b",
+          "atttypmod": 36,
+          "scrub_tier": "tier2_synthetic",
+          "null_frac": 0,
+          "avg_width": 16,
+          "n_distinct": -1,
+          "most_common_vals": null,
+          "most_common_freqs": null,
+          "histogram_bounds": [
+            "__pgshape_hb_0001",
+            "__pgshape_hb_0002",
+            "__pgshape_hb_0003",
+            "__pgshape_hb_0004"
+          ],
+          "correlation": 0.01,
+          "mcv_token_map_hint": {
+            "hot_top1": null,
+            "cold_synthetic": "__pgshape_cold_0001",
+            "top1_freq": 0
+          }
+        },
+        {
+          "attname": "status",
+          "data_type": "USER-DEFINED",
+          "udt_name": "order_status",
+          "typtype": "e",
+          "atttypmod": -1,
+          "scrub_tier": "tier1_exact",
+          "null_frac": 0,
+          "avg_width": 4,
+          "n_distinct": 5,
+          "most_common_vals": ["delivered", "shipped", "paid", "cancelled", "pending"],
+          "most_common_freqs": [0.75, 0.14, 0.08, 0.025, 0.005],
+          "histogram_bounds": null,
+          "correlation": 0.18,
+          "mcv_token_map_hint": {
+            "hot_top1": "delivered",
+            "cold_synthetic": null,
+            "top1_freq": 0.75
+          }
+        },
+        {
+          "attname": "total_cents",
+          "data_type": "integer",
+          "udt_name": "int4",
+          "typtype": "b",
+          "atttypmod": -1,
+          "scrub_tier": "tier2_synthetic",
+          "null_frac": 0,
+          "avg_width": 4,
+          "n_distinct": 4500,
+          "most_common_vals": ["1000001", "1000002"],
+          "most_common_freqs": [0.04, 0.03],
+          "histogram_bounds": ["2000001", "2000002", "2000003", "2000004"],
+          "correlation": 0.02,
+          "mcv_token_map_hint": {
+            "hot_top1": "1000001",
+            "cold_synthetic": "9000001",
+            "top1_freq": 0.04
+          }
+        },
+        {
+          "attname": "created_at",
+          "data_type": "timestamp with time zone",
+          "udt_name": "timestamptz",
+          "typtype": "b",
+          "atttypmod": -1,
+          "scrub_tier": "tier1_coarsened",
+          "null_frac": 0,
+          "avg_width": 8,
+          "n_distinct": -0.95,
+          "most_common_vals": null,
+          "most_common_freqs": null,
+          "histogram_bounds": [
+            "2025-01-01T00:00:00Z",
+            "2025-07-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+            "2026-07-01T00:00:00Z",
+            "2026-12-01T00:00:00Z"
+          ],
+          "correlation": 0.99,
+          "mcv_token_map_hint": {
+            "hot_top1": null,
+            "cold_synthetic": null,
+            "top1_freq": 0
+          }
+        }
+      ]
+    }
+  ]
+}

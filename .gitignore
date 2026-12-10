@@ -2,6 +2,7 @@ node_modules/
 dist/
 bench_report.json
 *.pgshape
+!examples/demo-pr/db/prod.pgshape
 summary.md
 .env
 .env.*
