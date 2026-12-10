@@ -1,14 +1,22 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs';
-import { Client } from 'pg';
+import { Client, type ClientConfig } from 'pg';
 import { formatScorecardMarkdown, runBenchmark } from './benchmark.js';
 import { collectPgShape } from './collector.js';
 import { diffPrAgainstMain } from './diff.js';
 import { explainDualPass } from './explainer.js';
 import { extractQueriesFromSource, type ExtractedQuery } from './extractor.js';
-import { collectBaseAndPrQueriesFromGit, upsertStickyPrComment } from './git_diff.js';
+import {
+  collectBaseAndPrQueriesFromGit,
+  collectRepoQueriesForTables,
+  upsertStickyPrComment,
+} from './git_diff.js';
 import { hydrateShadow } from './hydrator.js';
 import { runMcpStdioServer } from './mcp.js';
+import {
+  resolveDroppedIndexTables,
+  sanitizeMigrationSqlForShadow,
+} from './migrations.js';
 import { formatPrCommentMarkdown } from './reporter.js';
 import type { PgShapeV1 } from './schema.js';
 
@@ -17,16 +25,49 @@ function parseFlags(args: string[]): Record<string, string | boolean> {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (!arg.startsWith('--')) continue;
-    const key = arg.slice(2);
+    const body = arg.slice(2);
+    const eqIdx = body.indexOf('=');
+    if (eqIdx > 0) {
+      flags[body.slice(0, eqIdx)] = body.slice(eqIdx + 1);
+      continue;
+    }
     const next = args[i + 1];
     if (next && !next.startsWith('--')) {
-      flags[key] = next;
+      flags[body] = next;
       i++;
     } else {
-      flags[key] = true;
+      flags[body] = true;
     }
   }
   return flags;
+}
+
+function buildPgClientConfig(
+  url: string,
+  sslCaPath?: string,
+  sslNoVerify?: boolean
+): ClientConfig {
+  if (!sslCaPath && !sslNoVerify) {
+    return { connectionString: url };
+  }
+  // Strip pg-connection-string SSL query params so explicit ssl config is never overwritten
+  const parsed = new URL(url);
+  for (const key of ['sslmode', 'sslrootcert', 'sslcert', 'sslkey']) {
+    parsed.searchParams.delete(key);
+  }
+  if (sslCaPath) {
+    return {
+      connectionString: parsed.toString(),
+      ssl: {
+        ca: readFileSync(sslCaPath, 'utf8'),
+        rejectUnauthorized: true,
+      },
+    };
+  }
+  return {
+    connectionString: parsed.toString(),
+    ssl: { rejectUnauthorized: false },
+  };
 }
 
 function requireStringFlag(flags: Record<string, string | boolean>, name: string): string {
@@ -42,8 +83,10 @@ async function cmdCollect(flags: Record<string, string | boolean>): Promise<void
   const out = requireStringFlag(flags, 'out');
   const schemasRaw = typeof flags.schemas === 'string' ? flags.schemas : 'public';
   const schemas = schemasRaw.split(',').map((s) => s.trim()).filter(Boolean);
+  const sslCa = typeof flags['ssl-ca'] === 'string' ? flags['ssl-ca'] : undefined;
+  const sslNoVerify = Boolean(flags['ssl-no-verify']);
 
-  const client = new Client({ connectionString: url });
+  const client = new Client(buildPgClientConfig(url, sslCa, sslNoVerify));
   await client.connect();
   try {
     const shape = await collectPgShape(client, schemas);
@@ -70,7 +113,7 @@ async function cmdHydrate(flags: Record<string, string | boolean>): Promise<void
   try {
     const report = await hydrateShadow(client, ddlSql, shape, { verifyHookOrder });
     console.log(JSON.stringify(report, null, 2));
-    if (report.warnings.length > 0) {
+    if (report.statRestoreWarnings.length > 0) {
       process.exitCode = 1;
     }
   } finally {
@@ -198,23 +241,55 @@ async function cmdPrCheck(flags: Record<string, string | boolean>): Promise<void
   const baseRef = typeof flags['base-ref'] === 'string' ? flags['base-ref'] : 'origin/main';
   const headRef = typeof flags['head-ref'] === 'string' ? flags['head-ref'] : 'HEAD';
   const cwd = typeof flags.cwd === 'string' ? flags.cwd : process.cwd();
+  const migrationsDir =
+    typeof flags['migrations-dir'] === 'string' ? flags['migrations-dir'] : undefined;
+  const excludeSchemaFile = typeof flags.schema === 'string' ? flags.schema : undefined;
+  const replayMigrations = !Boolean(flags['no-replay-migrations']);
   const commentOut = typeof flags['comment-out'] === 'string' ? flags['comment-out'] : undefined;
   const jsonOut = typeof flags['json-out'] === 'string' ? flags['json-out'] : undefined;
   const failOnCritical = Boolean(flags['fail-on-critical']);
   const postComment = Boolean(flags['post-comment']);
 
   const shape = JSON.parse(readFileSync(shapePath, 'utf8')) as PgShapeV1;
-  const { baseQueries, prQueries } = collectBaseAndPrQueriesFromGit({
+  const collected = collectBaseAndPrQueriesFromGit({
     cwd,
     baseRef,
     headRef,
     shape,
+    migrationsDir,
+    excludeSchemaFile,
   });
+
+  const migrationFiles = replayMigrations ? collected.migrationFiles : [];
+  const baseQueries = [...collected.baseQueries];
+  const prQueries = [...collected.prQueries];
+
+  // Pre-Phase-1 DROP INDEX repo-wide impact scan (must run before Phase 2 drops the index!)
+  if (migrationFiles.length > 0) {
+    const allDroppedNames: string[] = [];
+    for (const m of migrationFiles) {
+      allDroppedNames.push(...sanitizeMigrationSqlForShadow(m.sql).droppedIndexNames);
+    }
+    const droppedTables = resolveDroppedIndexTables(allDroppedNames, shape);
+    if (droppedTables.length > 0) {
+      const repoImpactQueries = collectRepoQueriesForTables({
+        cwd,
+        headRef,
+        tables: droppedTables,
+        shape,
+        excludeFiles: new Set(collected.changedFiles),
+      });
+      baseQueries.push(...repoImpactQueries);
+      prQueries.push(...repoImpactQueries);
+    }
+  }
 
   const client = new Client({ connectionString: url });
   await client.connect();
   try {
-    const report = await diffPrAgainstMain(client, shape, baseQueries, prQueries);
+    const report = await diffPrAgainstMain(client, shape, baseQueries, prQueries, {
+      migrationFiles,
+    });
     const markdown = formatPrCommentMarkdown(report);
     if (commentOut) {
       writeFileSync(commentOut, markdown, 'utf8');

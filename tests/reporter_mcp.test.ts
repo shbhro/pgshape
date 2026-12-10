@@ -154,6 +154,84 @@ describe('Week-2 Module 4: PR Comment Reporter (reporter.ts)', () => {
     expect(md).not.toMatch(/\$[\d,]+/);
     expect(md).not.toMatch(/\/mo\b/i);
   });
+
+  it('1b. renders PR Migrations Replayed summary and Improved Plans section when migrations resolve a Seq Scan', () => {
+    const report: PrDiffReport = {
+      generatedAt: '2026-12-10T10:00:00Z',
+      totalQueries: 1,
+      regressions: 0,
+      newSeqScans: 0,
+      hotTenantFlips: 0,
+      unresolvable: 0,
+      shouldFailCheck: false,
+      migrations: {
+        replayedFiles: ['prisma/migrations/20261210_fix/migration.sql'],
+        addedIndexes: [
+          {
+            schema: 'public',
+            table: 'orders',
+            indexName: 'idx_orders_order_number',
+            estimatedPages: 6511,
+            indexDef: 'CREATE INDEX idx_orders_order_number ON public.orders USING btree (order_number)',
+          },
+        ],
+        droppedIndexes: [],
+        impactedTables: ['orders'],
+        warnings: [],
+      },
+      findings: [
+        {
+          id: 'prisma:abc123',
+          file: 'src/orders.repo.ts',
+          line: 14,
+          sourceKind: 'prisma',
+          sql: "SELECT * FROM orders WHERE order_number = 'ORD-999' LIMIT 1",
+          status: 'IMPROVED',
+          severity: 'OK',
+          confidence: 'HIGH',
+          confidenceReasons: [],
+          basePlan: {
+            primaryScanClass: 'SEQ_SCAN',
+            scanClasses: ['SEQ_SCAN'],
+            primaryJoinClass: null,
+            totalCost: 31889.6,
+            startupCost: 0,
+            planRows: 1,
+            nodeTypes: ['Seq Scan'],
+            rawPlan: [],
+          },
+          prPlan: {
+            primaryScanClass: 'INDEX_SCAN',
+            scanClasses: ['INDEX_SCAN'],
+            primaryJoinClass: null,
+            totalCost: 2.27,
+            startupCost: 0.43,
+            planRows: 1,
+            nodeTypes: ['Index Scan'],
+            rawPlan: [],
+          },
+          costMultiplier: 0.00007,
+          tableStats: {
+            table: 'public.orders',
+            reltuples: 1500000,
+            relpages: 31889,
+            heapMb: 249.13,
+          },
+          hotTenantFlip: false,
+          pass2ScanClass: null,
+          verifiedFix: null,
+        },
+      ],
+    };
+
+    const md = formatPrCommentMarkdown(report);
+    expect(md).toContain('PR Migrations Replayed');
+    expect(md).toContain('+1 index(es)');
+    expect(md).toContain('prisma/migrations/20261210_fix/migration.sql');
+    expect(md).toContain('Improved Plans');
+    expect(md).toContain('SEQ_SCAN');
+    expect(md).toContain('INDEX_SCAN');
+  });
 });
 
 describe('Week-2 Module 4: Local MCP Server (mcp.ts)', () => {

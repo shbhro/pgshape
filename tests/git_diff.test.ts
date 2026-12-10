@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   collectBaseAndPrQueriesFromGit,
+  collectRepoQueriesForTables,
   upsertStickyPrComment,
 } from '../src/git_diff';
 import { PR_COMMENT_MARKER } from '../src/reporter';
@@ -194,5 +195,66 @@ describe('Week-3 Module 1: Git-Diff PR Collector & Sticky Comment Upserter', () 
     expect(updated.commentId).toBe(303);
     expect(calls[1].method).toBe('PATCH');
     expect(calls[1].url).toContain('/repos/shbhro/demo/issues/comments/303');
+  });
+
+  it('3. routes PR migration SQL into migrationFiles and scans untouched repo queries for DROP INDEX tables', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pgshape-git-mig-'));
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-c', 'safe.directory=*', ...args], {
+        cwd: dir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
+
+    try {
+      git('init', '-b', 'main');
+      git('config', 'user.name', 'Muza');
+      git('config', 'user.email', 'test@example.com');
+
+      mkdirSync(join(dir, 'src'), { recursive: true });
+      writeFileSync(
+        join(dir, 'src/orders.repo.ts'),
+        `export function listOrders(orgId: number) {\n  return prisma.order.findMany({ where: { orgId }, take: 20 });\n}\n`,
+        'utf8'
+      );
+      git('add', '.');
+      git('commit', '-m', 'base');
+
+      git('checkout', '-b', 'drop-index-pr');
+      mkdirSync(join(dir, 'prisma/migrations/20261210_drop_idx'), { recursive: true });
+      writeFileSync(
+        join(dir, 'prisma/migrations/20261210_drop_idx/migration.sql'),
+        'DROP INDEX CONCURRENTLY IF EXISTS public.idx_orders_org;\n',
+        'utf8'
+      );
+      git('add', '.');
+      git('commit', '-m', 'drop index migration');
+
+      const collected = collectBaseAndPrQueriesFromGit({
+        cwd: dir,
+        baseRef: 'main',
+        headRef: 'HEAD',
+        shape: FIXTURE_SHAPE,
+      });
+
+      expect(collected.migrationFiles).toHaveLength(1);
+      expect(collected.migrationFiles[0].path).toBe(
+        'prisma/migrations/20261210_drop_idx/migration.sql'
+      );
+      // Migration SQL must NOT also be parsed as query files
+      expect(collected.prQueries).toHaveLength(0);
+
+      const impacted = collectRepoQueriesForTables({
+        cwd: dir,
+        headRef: 'HEAD',
+        tables: ['orders'],
+        shape: FIXTURE_SHAPE,
+      });
+      expect(impacted).toHaveLength(1);
+      expect(impacted[0].file).toBe('src/orders.repo.ts');
+      expect(impacted[0].sql).toContain('org_id =');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
