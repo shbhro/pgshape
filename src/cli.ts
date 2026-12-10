@@ -85,15 +85,36 @@ async function cmdCollect(flags: Record<string, string | boolean>): Promise<void
   const schemas = schemasRaw.split(',').map((s) => s.trim()).filter(Boolean);
   const sslCa = typeof flags['ssl-ca'] === 'string' ? flags['ssl-ca'] : undefined;
   const sslNoVerify = Boolean(flags['ssl-no-verify']);
+  const allowExactColumns =
+    typeof flags['allow-exact-columns'] === 'string'
+      ? flags['allow-exact-columns'].split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
+  const allowExactEnums = Boolean(flags['allow-exact-enums']);
 
   const client = new Client(buildPgClientConfig(url, sslCa, sslNoVerify));
   await client.connect();
   try {
-    const shape = await collectPgShape(client, schemas);
+    const shape = await collectPgShape(client, schemas, {
+      allowExactColumns,
+      allowExactEnums,
+    });
     writeFileSync(out, JSON.stringify(shape, null, 2), 'utf8');
+    const retainedExact: string[] = [];
+    for (const rel of shape.relations) {
+      for (const attr of rel.attributes) {
+        if (attr.scrub_tier === 'tier1_exact' && attr.udt_name !== 'bool') {
+          retainedExact.push(`${rel.schemaname}.${rel.relname}.${attr.attname}`);
+        }
+      }
+    }
     console.log(
       `Collected .pgshape v${shape.version} (${shape.relations.length} relations, ${shape.warnings.length} warnings) -> ${out}`
     );
+    if (retainedExact.length > 0) {
+      console.log(`Retained non-boolean tier1_exact columns (opt-in): ${retainedExact.join(', ')}`);
+    } else {
+      console.log('Retained non-boolean tier1_exact columns: none (strict Zero-PII default)');
+    }
   } finally {
     await client.end();
   }

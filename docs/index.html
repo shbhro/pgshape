@@ -397,18 +397,18 @@
           </table>
 
           <div class="pr-finding">
-            <div><strong>CRITICAL</strong> — <code>src/orders.repo.ts:13</code> (<code>prisma</code>) · Confidence: <code>HIGH</code></div>
+            <div><strong>CRITICAL</strong> — <code>examples/demo-pr/after/orders.repo.ts:13</code> (<code>prisma</code>) · Confidence: <code>HIGH</code></div>
             <div class="pr-meta">
               Table: <strong>public.orders</strong> (<strong>1,500,000</strong> rows · <strong>249.13 MB</strong> heap) ·
-              PR Plan: <strong>SEQ_SCAN</strong> (cost <strong>31,889.60</strong>)
+              PR Plan: <strong>SEQ_SCAN</strong> (cost <strong>40,701.60</strong>)
             </div>
-            <div><strong>HypoPG-Verified Fix (Verified on 0-Row Shadow DB):</strong></div>
+            <div><strong>HypoPG Index Suggestion (Postgres chose this hypothetical index on the 0-row shadow DB):</strong></div>
             <pre>CREATE INDEX CONCURRENTLY idx_pgshape_orders_order_number
   ON public.orders (order_number);</pre>
             <div class="pr-win">
               <span>✓ SEQ_SCAN → INDEX_SCAN</span>
-              <span>✓ 99.99% cost drop (31,889.60 → 2.27)</span>
-              <span>✓ Est. virtual index: 56.06 MiB</span>
+              <span>✓ 99.99% cost drop (40,701.60 → 2.27)</span>
+              <span>✓ Est. virtual index: 56.06 MB</span>
             </div>
           </div>
         </div>
@@ -466,9 +466,9 @@
 
     <section id="setup">
       <div class="sec-eyebrow">5-Minute Setup</div>
-      <h2>Start in warn-only mode — zero risk to your deploys.</h2>
+      <h2>Start in warn-only mode — query findings won't fail the check.</h2>
       <p class="sec-sub">
-        Collect a ~50 KB scrubbed stats snapshot inside your VPC, audit it with <code>grep</code>/<code>jq</code> in 60 seconds, then drop the GitHub Action into your repo.
+        Collect a ~50 KB scrubbed stats snapshot inside your VPC (strict Zero-PII default: only booleans retained verbatim unless you explicitly opt in), audit <code>tier1_exact</code> with <code>jq</code>, then drop the GitHub Action into your repo.
       </p>
 
       <div class="steps">
@@ -476,12 +476,14 @@
           <div class="step-num">STEP 1 · INSIDE VPC</div>
           <h3>Collect 0-PII Stats</h3>
           <div class="copy-wrap">
-            <button class="copy-btn" data-copy="pg_dump --schema-only --no-owner --no-privileges &quot;$PROD_RO_URL&quot; > db/schema.sql&#10;npx pgshape collect --url &quot;$PROD_RO_URL&quot; --schemas auto --out db/prod.pgshape">Copy</button>
+            <button class="copy-btn" data-copy="pg_dump --schema-only --no-owner --no-privileges &quot;$PROD_RO_URL&quot; > db/schema.sql&#10;git clone https://github.com/shbhro/pgshape.git /tmp/pgshape&#10;npm --prefix /tmp/pgshape ci && npm --prefix /tmp/pgshape run build&#10;node /tmp/pgshape/dist/cli.js collect --url &quot;$PROD_RO_URL&quot; --schemas auto --out db/prod.pgshape">Copy</button>
             <pre>pg_dump --schema-only \
   --no-owner --no-privileges \
   "$PROD_RO_URL" &gt; db/schema.sql
 
-npx pgshape collect \
+git clone https://github.com/shbhro/pgshape.git /tmp/pgshape
+npm --prefix /tmp/pgshape ci &amp;&amp; npm --prefix /tmp/pgshape run build
+node /tmp/pgshape/dist/cli.js collect \
   --url "$PROD_RO_URL" \
   --schemas auto \
   --out db/prod.pgshape</pre>
@@ -492,14 +494,16 @@ npx pgshape collect \
           <div class="step-num">STEP 2 · 60-SEC AUDIT</div>
           <h3>Verify Zero PII</h3>
           <div class="copy-wrap">
-            <button class="copy-btn" data-copy="jq '[.relations[].attributes[].scrub_tier] | group_by(.) | map({tier: .[0], count: length})' db/prod.pgshape">Copy</button>
-            <pre># Check scrub tiers
-jq '[.relations[].attributes[]
-  .scrub_tier] | group_by(.)
-  | map({tier: .[0], count: length})' \
+            <button class="copy-btn" data-copy="jq '[.relations[] | .relname as $t | .attributes[] | select(.scrub_tier == &quot;tier1_exact&quot;) | {table: $t, col: .attname, type: .udt_name, vals: .most_common_vals}]' db/prod.pgshape">Copy</button>
+            <pre># Primary audit: exact retained values
+# (only booleans under strict default)
+jq '[.relations[] | .relname as $t
+  | .attributes[]
+  | select(.scrub_tier == "tier1_exact")
+  | {table: $t, col: .attname, vals: .most_common_vals}]' \
   db/prod.pgshape
 
-# Must return 0 matches
+# Spot check (must return 0 matches)
 grep -iE '(@gmail|\+880)' \
   db/prod.pgshape</pre>
           </div>
@@ -509,8 +513,9 @@ grep -iE '(@gmail|\+880)' \
           <div class="step-num">STEP 3 · GITHUB ACTION</div>
           <h3>Enable PR Checks</h3>
           <div class="copy-wrap">
-            <button class="copy-btn" data-copy="- uses: shbhro/pgshape@main&#10;  with:&#10;    pgshape-file: db/prod.pgshape&#10;    schema-file: db/schema.sql&#10;    pg-major: '18'&#10;    base-ref: origin/${{ github.base_ref }}&#10;    fail-on-critical: 'false'">Copy</button>
+            <button class="copy-btn" data-copy="- uses: shbhro/pgshape@main&#10;  continue-on-error: true&#10;  with:&#10;    pgshape-file: db/prod.pgshape&#10;    schema-file: db/schema.sql&#10;    pg-major: '18'&#10;    base-ref: origin/${{ github.base_ref }}&#10;    fail-on-critical: 'false'">Copy</button>
             <pre>- uses: shbhro/pgshape@main
+  continue-on-error: true
   with:
     pgshape-file: db/prod.pgshape
     schema-file: db/schema.sql

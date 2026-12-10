@@ -976,7 +976,36 @@ function scrubTier2Synthetic(
   };
 }
 
-export function scrubAttribute(raw: RawPgStatRow): AttributeStats {
+export interface ScrubOptions {
+  /**
+   * Explicitly allow verbatim MCV/histogram retention for audited columns
+   * ("table.column" or "schema.table.column", case-insensitive).
+   * Applies only to pg_enum and non-sensitive low-cardinality int2/int4 columns.
+   */
+  allowExactColumns?: string[];
+  /**
+   * Explicitly opt in to retain verbatim labels for all pg_enum columns.
+   * Default: false (strict Zero-PII: only boolean true/false is retained verbatim).
+   */
+  allowExactEnums?: boolean;
+}
+
+function isColumnAllowlisted(raw: RawPgStatRow, allowExactColumns?: string[]): boolean {
+  if (!allowExactColumns || allowExactColumns.length === 0) {
+    return false;
+  }
+  const tableCol = `${raw.tablename}.${raw.attname}`.toLowerCase();
+  const schemaTableCol = `${raw.schemaname}.${raw.tablename}.${raw.attname}`.toLowerCase();
+  for (const entry of allowExactColumns) {
+    const norm = entry.trim().toLowerCase();
+    if (norm === tableCol || norm === schemaTableCol) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function scrubAttribute(raw: RawPgStatRow, opts: ScrubOptions = {}): AttributeStats {
   // Resolve domains (typtype === 'd')
   let effectiveUdt = raw.udt_name;
   let effectiveTyptype = raw.typtype;
@@ -1007,14 +1036,24 @@ export function scrubAttribute(raw: RawPgStatRow): AttributeStats {
     return makeTier3Dropped(raw);
   }
 
-  // Tier 1 Exact: enums, booleans, and non-sensitive low-cardinality small integers
-  const isSmallNonSensitiveInt =
+  const allowlisted = isColumnAllowlisted(raw, opts.allowExactColumns);
+
+  // Strict Zero-PII default: pg_enum drops MCV/histogram unless explicitly opted in
+  // (avoids leaking PII stored in enum labels while staying PG stat-restore valid)
+  if (effectiveTyptype === 'e' && !opts.allowExactEnums && !allowlisted) {
+    return makeTier3Dropped(raw);
+  }
+
+  // Tier 1 Exact: bool always; pg_enum & non-sensitive low-cardinality int2/int4 ONLY on explicit opt-in
+  const isOptedInEnum = effectiveTyptype === 'e' && (Boolean(opts.allowExactEnums) || allowlisted);
+  const isOptedInSmallInt =
+    allowlisted &&
     SMALL_INT_UDTS.has(effectiveUdt) &&
     raw.n_distinct > 0 &&
     raw.n_distinct <= 50 &&
     !isSensitiveColumnName(raw.attname);
 
-  if (effectiveTyptype === 'e' || effectiveUdt === 'bool' || isSmallNonSensitiveInt) {
+  if (effectiveUdt === 'bool' || isOptedInEnum || isOptedInSmallInt) {
     const hasMcvs =
       raw.most_common_vals !== null &&
       raw.most_common_freqs !== null &&

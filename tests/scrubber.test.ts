@@ -80,7 +80,7 @@ function makeRawRow(overrides: Partial<RawPgStatRow>): RawPgStatRow {
 
 describe('PGShape v1 Data Model & Type-Tiered Zero-PII Scrubber', () => {
   describe('1. Tier-1 Exact: pg_enum and bool preserved verbatim', () => {
-    it('preserves pg_enum (order_status) MCVs and freqs verbatim with tier1_exact', () => {
+    it('drops pg_enum labels by default (strict Zero-PII, even if an email is stored in an enum) and retains them only on explicit opt-in', () => {
       const raw = makeRawRow({
         tablename: 'orders',
         attname: 'status',
@@ -97,10 +97,34 @@ describe('PGShape v1 Data Model & Type-Tiered Zero-PII Scrubber', () => {
         correlation: 0.2,
       });
 
-      const scrubbed = scrubAttribute(raw);
+      // Strict default: drops enum labels completely (0 verbatim enum labels exported)
+      const strictDefault = scrubAttribute(raw);
+      expect(strictDefault.scrub_tier).toBe('tier3_dropped');
+      expect(strictDefault.most_common_vals).toBeNull();
+      expect(strictDefault.histogram_bounds).toBeNull();
+      expect(validatePgShape(makeShape([strictDefault]))).toEqual([]);
 
-      expect(scrubbed.scrub_tier).toBe('tier1_exact');
-      expect(scrubbed.most_common_vals).toEqual([
+      // Reproduces real-world enum-with-email leak vector: must NOT export verbatim by default
+      const emailEnum = scrubAttribute(
+        makeRawRow({
+          tablename: 'contacts',
+          attname: 'contact_label',
+          data_type: 'USER-DEFINED',
+          udt_name: 'contact_enum',
+          typtype: 'e',
+          most_common_vals: ['alice.secret@acmecorp.invalid'],
+          most_common_freqs: [0.9],
+          histogram_bounds: null,
+        })
+      );
+      expect(emailEnum.scrub_tier).toBe('tier3_dropped');
+      expect(JSON.stringify(emailEnum)).not.toContain('alice.secret@acmecorp.invalid');
+      expect(auditZeroPiiLeaks(makeShape([emailEnum]), ['alice.secret@acmecorp.invalid'])).toEqual([]);
+
+      // Explicit per-column opt-in retains exact enum labels
+      const optedIn = scrubAttribute(raw, { allowExactColumns: ['orders.status'] });
+      expect(optedIn.scrub_tier).toBe('tier1_exact');
+      expect(optedIn.most_common_vals).toEqual([
         'delivered',
         'paid',
         'pending',
@@ -108,14 +132,18 @@ describe('PGShape v1 Data Model & Type-Tiered Zero-PII Scrubber', () => {
         'cancelled',
         'refunded',
       ]);
-      expect(scrubbed.most_common_freqs).toEqual([0.45, 0.25, 0.12, 0.1, 0.05, 0.03]);
-      expect(scrubbed.histogram_bounds).toBeNull();
-      expect(scrubbed.mcv_token_map_hint).toEqual({
+      expect(optedIn.most_common_freqs).toEqual([0.45, 0.25, 0.12, 0.1, 0.05, 0.03]);
+      expect(optedIn.histogram_bounds).toBeNull();
+      expect(optedIn.mcv_token_map_hint).toEqual({
         hot_top1: 'delivered',
         cold_synthetic: null,
         top1_freq: 0.45,
       });
-      expect(validatePgShape(makeShape([scrubbed]))).toEqual([]);
+      expect(validatePgShape(makeShape([optedIn]))).toEqual([]);
+
+      // Explicit allowExactEnums opt-in also retains exact enum labels
+      const optedInAllEnums = scrubAttribute(raw, { allowExactEnums: true });
+      expect(optedInAllEnums.scrub_tier).toBe('tier1_exact');
     });
 
     it('preserves bool columns verbatim with tier1_exact', () => {
@@ -537,7 +565,7 @@ describe('PGShape v1 Data Model & Type-Tiered Zero-PII Scrubber', () => {
       expect(JSON.stringify(userPin)).not.toContain('4321');
       expect(validatePgShape(makeShape([userPin]))).toEqual([]);
 
-      const statusCode = scrubAttribute(
+      const statusCodeDefault = scrubAttribute(
         makeRawRow({
           tablename: 'orders',
           attname: 'status_code',
@@ -550,10 +578,28 @@ describe('PGShape v1 Data Model & Type-Tiered Zero-PII Scrubber', () => {
         })
       );
 
-      expect(statusCode.scrub_tier).toBe('tier1_exact');
-      expect(statusCode.most_common_vals).toEqual(['1', '2', '3']);
-      expect(statusCode.histogram_bounds).toEqual(['4', '7', '10']);
-      expect(validatePgShape(makeShape([statusCode]))).toEqual([]);
+      // Strict default: even non-sensitive low-card int4 scrubs to tier2_synthetic
+      expect(statusCodeDefault.scrub_tier).toBe('tier2_synthetic');
+      expect(validatePgShape(makeShape([statusCodeDefault]))).toEqual([]);
+
+      // Explicit per-column opt-in retains non-sensitive status_code verbatim (while user_pin stays blocked)
+      const statusCodeOptIn = scrubAttribute(
+        makeRawRow({
+          tablename: 'orders',
+          attname: 'status_code',
+          data_type: 'integer',
+          udt_name: 'int4',
+          n_distinct: 10,
+          most_common_vals: ['1', '2', '3'],
+          most_common_freqs: [0.5, 0.3, 0.1],
+          histogram_bounds: ['4', '7', '10'],
+        }),
+        { allowExactColumns: ['orders.status_code'] }
+      );
+      expect(statusCodeOptIn.scrub_tier).toBe('tier1_exact');
+      expect(statusCodeOptIn.most_common_vals).toEqual(['1', '2', '3']);
+      expect(statusCodeOptIn.histogram_bounds).toEqual(['4', '7', '10']);
+      expect(validatePgShape(makeShape([statusCodeOptIn]))).toEqual([]);
     });
   });
 
@@ -806,7 +852,8 @@ describe('PGShape v1 Data Model & Type-Tiered Zero-PII Scrubber', () => {
             most_common_vals: ['1', '2'],
             most_common_freqs: [0.6, 0.3],
             histogram_bounds: ['3', '5', '9'],
-          })
+          }),
+          { allowExactColumns: [`test_table.${safeCol}`] }
         );
         expect(scrubbed.scrub_tier).toBe('tier1_exact');
         expect(scrubbed.most_common_vals).toEqual(['1', '2']);

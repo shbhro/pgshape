@@ -56,7 +56,7 @@ function formatFinding(f: QueryRegressionFinding): string {
     const fix = f.verifiedFix;
     lines.push(
       '',
-      `**HypoPG-Verified Fix** (planner cost **${fix.result.before.totalCost.toFixed(2)} → ${fix.result.after.totalCost.toFixed(2)}**, **-${fix.result.costReductionPct.toFixed(2)}%**, estimated index size **${formatBytesMb(fix.result.hypopgSizeBytes)}**):`,
+      `**HypoPG Index Suggestion** (Postgres chose hypothetical index on 0-row shadow DB; planner cost **${fix.result.before.totalCost.toFixed(2)} → ${fix.result.after.totalCost.toFixed(2)}**, **-${fix.result.costReductionPct.toFixed(2)}%**, estimated index size **${formatBytesMb(fix.result.hypopgSizeBytes)}**):`,
       '```sql',
       `${fix.candidate.ddl};`,
       '```'

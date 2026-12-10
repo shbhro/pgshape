@@ -367,8 +367,8 @@ export async function runBenchmark(opts: BenchOptions): Promise<FullBenchmarkRep
   await shadowClient.connect();
 
   try {
-    // 1. Collect Zero-PII .pgshape from Truth (read-only catalogs)
-    const shape = await collectPgShape(truthClient, ['public']);
+    // 1. Collect Zero-PII .pgshape from Truth (read-only catalogs; opt in to synthetic benchmark enums)
+    const shape = await collectPgShape(truthClient, ['public'], { allowExactEnums: true });
     if (opts.shapeOutPath) {
       writeFileSync(opts.shapeOutPath, JSON.stringify(shape, null, 2), 'utf8');
     }

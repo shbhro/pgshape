@@ -17,7 +17,8 @@ if [ ! -f "${ROOT_DIR}/dist/cli.js" ]; then
 fi
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-  if ! docker pull "$IMAGE" >/dev/null 2>&1; then
+  echo "Pulling 0-row shadow image (${IMAGE})..."
+  if ! docker pull "$IMAGE"; then
     echo "Prebuilt image ${IMAGE} unavailable; building locally from docker/Dockerfile.shadow..."
     IMAGE="pgshape-shadow-local:18"
     docker build \

@@ -10,25 +10,22 @@ Your CI database has 50 seed rows, so a missing index passes every test — then
 
 ## What PGShape Posts on Your Pull Request
 
-When a PR adds an unindexed query (or drops an index still used elsewhere in your codebase), PGShape posts one sticky comment with physical facts and a mathematically verified fix:
+When a PR adds an unindexed query (or drops an index still used elsewhere in your codebase), PGShape posts one sticky comment with physical facts and a `HypoPG` index suggestion where Postgres chose the hypothetical index on the 0-row shadow database:
 
-> ### PGShape Query Plan Check — Production-Scale Regression Detected
+> ### PGShape Query Plan Check — Action Required (Production-Scale Seq Scan Detected)
 >
 > | Queries Checked | Plan Regressions | New Large Seq Scans | Hot-Tenant Skew Flips | Unresolvable Dynamic |
 > | :---: | :---: | :---: | :---: | :---: |
 > | 2 | 0 | 1 | 0 | 0 |
 >
-> #### 1. CRITICAL — `src/orders.repo.ts:13` (`prisma`) · Confidence: `HIGH`
-> - **Status:** `NEW_SEQ_SCAN`
-> - **Table Physical Stats:** `public.orders` — **1,500,000** rows, **31,889** pages (**249.13 MB** heap)
-> - **PR Plan:** `SEQ_SCAN` (planner cost **31,889.60**)
+> #### [CRITICAL] `examples/demo-pr/after/orders.repo.ts:13` (prisma) — NEW_SEQ_SCAN
+> - **Plan:** `SEQ_SCAN` | **Planner Cost:** 40701.60 | **Confidence:** `HIGH`
+> - **Production Table Scale:** `public.orders` — **1,500,000 rows** / 31,889 pages (**249.13 MB** heap)
 >
-> **HypoPG-Verified Fix (Verified on 0-Row Shadow DB):**
+> **HypoPG Index Suggestion** (Postgres chose hypothetical index on 0-row shadow DB; planner cost **40701.60 → 2.27**, **-99.99%**, estimated index size **56.06 MB**):
 > ```sql
 > CREATE INDEX CONCURRENTLY idx_pgshape_orders_order_number ON public.orders (order_number);
 > ```
-> - **Plan Improvement:** `SEQ_SCAN` → `INDEX_SCAN` (**99.99%** cost reduction, `31,889.60 → 2.27`)
-> - **Estimated Virtual Index Size:** **56.06 MiB** (`58.78 MB` decimal)
 
 Commit that index in a PR migration (`prisma/migrations`, `drizzle/`, `supabase/migrations`, or `db/migrations`) and PGShape replays it automatically and flips the check to **GREEN**.
 
@@ -61,7 +58,7 @@ Measured across a 50-query multi-tenant SaaS benchmark (35% whale-tenant skew, 9
 
 `pgshape collect` runs inside `BEGIN TRANSACTION READ ONLY` with `statement_timeout = 10s` and `lock_timeout = 1s`, **never** runs `SELECT` against user tables, and **never** queries raw `pg_statistic`. Every column goes through Type-Tiered scrubbing before leaving your VPC:
 
-- **Tier 1 Exact (`bool`, `pg_enum`, non-sensitive low-cardinality status `int2`/`int4`):** Preserved for exact selectivity (`status = 'pending'`). Any column matching `/(?:^id$|_id$|ssn|pin|age|dob|score|zip|year|birth|cvv|last4|salary|income|tax|phone|account|tenant|org|user|customer)/i` or camelCase `*Id` is forced into Tier 2.
+- **Tier 1 Exact (Strict Opt-In):** Under the strict Zero-PII default, **only `bool` (`true`/`false`)** values are retained verbatim. `pg_enum` labels are dropped (`tier3_dropped`) and low-cardinality `int2`/`int4` columns are scrubbed (`tier2_synthetic`) unless you explicitly opt in via `--allow-exact-columns orders.status,users.role` or `--allow-exact-enums`. Sensitive column names (`/(?:^id$|_id$|ssn|pin|age|dob|score|zip|year|birth|cvv|last4|salary|income|tax|phone|account|tenant|org|user|customer)/i` or camelCase `*Id`) are always forced into Tier 2 even if allowlisted.
 - **Tier 1 Coarsened (`date`, `timestamp`, `timestamptz`):** Histogram bounds coarsened to hour/day buckets, deduplicated strictly ascending (`infinity`/`-infinity` handled safely).
 - **Tier 2 Synthetic (`text`, `varchar(N)`, `uuid`, `bigint`, `int4`, `int2`, `numeric`, `inet`, `bytea`, `time`, `timetz`, `interval`, `macaddr`, `money`, `oid`, `bit`, `varbit`):** 100% of raw values are stripped and replaced with PG-type-valid, `atttypmod`-bounded, collation-safe MCV-disjoint ascending tokens (`__pgshape_mcv_001`, `1000001`, `00000000-0000-0000-0000-000000000001`, `192.0.2.1`) while preserving exact `most_common_freqs`, `n_distinct`, `null_frac`, `avg_width`, and `correlation`.
 - **Tier 3 Dropped (`jsonb`, `json`, `vector`, `tsvector`, `xml`, arrays, ranges, composites, checked domains, unknown UDTs):** MCVs and histograms dropped completely; scalar column width/null fraction retained.
@@ -146,7 +143,7 @@ Tools exposed:
 ## CLI Commands
 
 ```bash
-pgshape collect  --url <prod_url> --out <file.pgshape> [--schemas auto|public,billing] [--ssl-ca <pem>] [--ssl-no-verify]
+pgshape collect  --url <prod_url> --out <file.pgshape> [--schemas auto|public,billing] [--allow-exact-columns t.c,...] [--allow-exact-enums] [--ssl-ca <pem>] [--ssl-no-verify]
 pgshape hydrate  --url <shadow_url> --schema <schema.sql> --shape <file.pgshape> [--verify-hook]
 pgshape explain  --url <shadow_url> --shape <file.pgshape> --sql "<query>" [--mode typical|hot_tenant]
 pgshape pr-check --url <shadow_url> --shape <file.pgshape> [--schema <schema.sql>] [--base-ref origin/main] [--migrations-dir <dir>] [--no-replay-migrations] [--fail-on-critical] [--post-comment]

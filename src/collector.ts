@@ -10,7 +10,7 @@ import {
   type RawPgStatRow,
   type RelationStats,
 } from './schema.js';
-import { scrubAttribute } from './scrubber.js';
+import { scrubAttribute, type ScrubOptions } from './scrubber.js';
 
 export interface PgQueryClient {
   query<T = Record<string, unknown>>(text: string, values?: unknown[]): Promise<{ rows: T[] }>;
@@ -288,9 +288,12 @@ function makeLookupKey(schemaname: string, relname: string): string {
   return JSON.stringify([schemaname, relname]);
 }
 
+export type CollectOptions = ScrubOptions;
+
 export async function collectPgShape(
   client: PgQueryClient,
-  schemas: string[] = ['public']
+  schemas: string[] = ['public'],
+  opts: CollectOptions = {}
 ): Promise<PgShapeV1> {
   await client.query('BEGIN TRANSACTION READ ONLY');
   try {
@@ -372,11 +375,17 @@ export async function collectPgShape(
         correlation:
           row.correlation === null || row.correlation === undefined ? null : Number(row.correlation),
       };
-      const scrubbed = scrubAttribute(rawAttr);
+      const scrubbed = scrubAttribute(rawAttr, opts);
 
       const isStandardSemiStructuredOrArray =
         KNOWN_SEMI_STRUCTURED_UDTS.has(rawAttr.udt_name) || rawAttr.udt_name.startsWith('_');
-      if (scrubbed.scrub_tier === 'tier3_dropped' && !isStandardSemiStructuredOrArray) {
+      const isEnumDroppedByStrictDefault =
+        rawAttr.typtype === 'e' || rawAttr.base_typtype === 'e';
+      if (
+        scrubbed.scrub_tier === 'tier3_dropped' &&
+        !isStandardSemiStructuredOrArray &&
+        !isEnumDroppedByStrictDefault
+      ) {
         warnings.push({
           code: 'UNSUPPORTED_TYPE_DROPPED',
           schema: row.schemaname,

@@ -41,46 +41,53 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO pgshape_ro;
 
 ## 2. Export Schema DDL + Collect `.pgshape` Inside Your VPC (2 Minutes)
 
-Run these two commands from your VPC bastion, CI runner with replica access, or laptop over VPN:
+Run these commands from your VPC bastion, CI runner with replica access, or laptop over VPN (requires Node 24):
 
 ```bash
 # 1. Export schema-only DDL (0 rows, 0 data)
 pg_dump --schema-only --no-owner --no-privileges \
   "$PROD_READONLY_DATABASE_URL" > db/schema.sql
 
-# 2. Collect scrubbed Zero-PII statistics (~50 KB JSON)
-npx pgshape collect \
+# 2. Clone & build PGShape CLI locally
+git clone https://github.com/shbhro/pgshape.git /tmp/pgshape
+npm --prefix /tmp/pgshape ci && npm --prefix /tmp/pgshape run build
+
+# 3. Collect scrubbed Zero-PII statistics (~50 KB JSON, strict default)
+node /tmp/pgshape/dist/cli.js collect \
   --url "$PROD_READONLY_DATABASE_URL" \
   --schemas auto \
   --ssl-ca /path/to/ca-bundle.pem \
   --out db/prod.pgshape
 ```
 
-`--schemas auto` automatically discovers every non-system schema in your database (excluding `pg_*`, `information_schema`, `auth`, `storage`, `realtime`, `supabase_*`, `extensions`, `vault`, `graphql*`, `pgbouncer`, `pgsodium`, `cron`, `net`, `tiger`, `topology`). Use `--schemas public,billing` if you want an explicit allowlist.
+- **Strict Zero-PII Default:** By default, **only boolean (`true`/`false`)** values are retained verbatim. All `pg_enum` labels are dropped (`tier3_dropped`) and all `int2`/`int4` columns are replaced with synthetic integers (`tier2_synthetic`) so an email, slug, or sensitive label stored in an enum can never leak.
+- **Optional Explicit Opt-In:** If you want exact selectivity on audited non-sensitive status columns (e.g., `orders.status`), pass `--allow-exact-columns orders.status,users.role` (or `--allow-exact-enums` if every enum in your schema contains only non-sensitive labels). `pgshape collect` prints every non-boolean `tier1_exact` column retained at the end of the run.
+- `--schemas auto` automatically discovers every non-system schema in your database (excluding `pg_*`, `information_schema`, `auth`, `storage`, `realtime`, `supabase_*`, `extensions`, `vault`, `graphql*`, `pgbouncer`, `pgsodium`, `cron`, `net`, `tiger`, `topology`). Use `--schemas public,billing` for an explicit allowlist.
 
 ---
 
 ## 3. CTO / Security Team 60-Second Zero-PII Audit Protocol
 
-Before committing `db/prod.pgshape` (or storing it as a private GitHub Actions artifact), run these four commands to verify with your own eyes that **0 bytes of customer PII** exist in the file:
+Before committing `db/prod.pgshape` (or storing it as a private GitHub Actions artifact), run these four commands to verify that **0 bytes of customer PII** exist in the file:
 
 ```bash
 # 1. Confirm file size is tiny (typically 20 KB - 150 KB, zero row payloads)
 ls -lh db/prod.pgshape
 
-# 2. Inspect scrub tier breakdown across every column
+# 2. Primary audit: inspect EVERY tier1_exact column (under strict default, only booleans appear)
+jq '[.relations[] | .relname as $t | .attributes[] | select(.scrub_tier == "tier1_exact") | {table: $t, col: .attname, type: .udt_name, vals: .most_common_vals}]' db/prod.pgshape
+
+# 3. Inspect scrub tier breakdown across all columns
 jq '[.relations[].attributes[].scrub_tier] | group_by(.) | map({tier: .[0], count: length})' db/prod.pgshape
 
-# 3. Search for any known production email, phone, customer name, or domain (must return exit code 1 / 0 matches)
+# 4. Spot check: search for known email domains, phones, or IDs (must return exit code 1 / 0 matches)
 grep -iE '(@gmail\.com|@yourcustomer\.com|\+880|\+1-[0-9]{3}|[0-9]{3}-[0-9]{2}-[0-9]{4})' db/prod.pgshape
-
-# 4. Inspect every Tier-1 exact column (only booleans, pg_enums, and non-sensitive low-cardinality int2/int4 status codes)
-jq '[.relations[] | .relname as $t | .attributes[] | select(.scrub_tier == "tier1_exact") | {table: $t, col: .attname, type: .udt_name, vals: .most_common_vals}]' db/prod.pgshape
 ```
 
-**What you will see:**
-- Every `text`, `varchar`, `uuid`, `bigint`, `numeric`, `inet`, `bytea`, and sensitive column (`id`, `*_id`, `*Id`, `ssn`, `pin`, `age`, `dob`, `score`, `zip`, `year`, `birth`, `cvv`, `last4`, `salary`, `income`, `tax`, `phone`, `account`, `tenant`, `org`, `user`, `customer`) is `tier2_synthetic` — replaced with synthetic ascending tokens (`__pgshape_mcv_001`, `1000001`, `00000000-0000-0000-0000-000000000001`, `192.0.2.1`).
-- Every `jsonb`, `json`, `vector`, `tsvector`, `xml`, array, range, composite, or checked-domain column is `tier3_dropped` — `most_common_vals` and `histogram_bounds` are `null`.
+**What you will see (under strict default):**
+- **Only `bool` columns** appear in `tier1_exact` unless you explicitly opted in via `--allow-exact-columns` / `--allow-exact-enums`.
+- Every `text`, `varchar`, `uuid`, `bigint`, `int2`, `int4`, `numeric`, `inet`, `bytea`, and sensitive column (`id`, `*_id`, `*Id`, `ssn`, `pin`, `age`, `dob`, `score`, `zip`, `year`, `birth`, `cvv`, `last4`, `salary`, `income`, `tax`, `phone`, `account`, `tenant`, `org`, `user`, `customer`) is `tier2_synthetic` — replaced with synthetic ascending tokens (`__pgshape_mcv_001`, `1000001`, `00000000-0000-0000-0000-000000000001`, `192.0.2.1`).
+- Every `pg_enum` (unless opted in), `jsonb`, `json`, `vector`, `tsvector`, `xml`, array, range, composite, or checked-domain column is `tier3_dropped` — `most_common_vals` and `histogram_bounds` are `null`.
 
 ---
 
@@ -106,12 +113,13 @@ jobs:
           fetch-depth: 0
 
       - uses: shbhro/pgshape@main
+        continue-on-error: true           # Optional during Week 1 so setup/infra errors never block merges either
         with:
           pgshape-file: db/prod.pgshape
           schema-file: db/schema.sql
           pg-major: '18'                  # '16', '17', or '18' matching production
           base-ref: origin/${{ github.base_ref }}
-          fail-on-critical: 'false'       # Start in warn-only mode for week 1; flip to 'true' once calibrated
+          fail-on-critical: 'false'       # Query findings won't fail the check; flip to 'true' once calibrated
           post-comment: 'true'
 ```
 
