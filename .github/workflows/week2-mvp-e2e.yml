@@ -1,0 +1,132 @@
+name: Week-2 MVP End-to-End Verification
+
+on:
+  push:
+    branches: [main, feat/week2-mvp-core]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  week2-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PG_MAJOR: '18'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run full unit tests and TypeScript typecheck
+        run: |
+          npm test
+          npm run typecheck
+
+      - name: Build and start Truth + Shadow PG 18 containers
+        run: docker compose -f docker/docker-compose.yml up -d --build --wait
+
+      - name: Seed 550K-row Truth DB, collect .pgshape, and hydrate 0-row Shadow DB
+        run: |
+          docker compose -f docker/docker-compose.yml exec -T truth \
+            psql -U postgres -d pgshape_bench -v ON_ERROR_STOP=1 < bench/schema.sql
+          docker compose -f docker/docker-compose.yml exec -T truth \
+            psql -U postgres -d pgshape_bench -v ON_ERROR_STOP=1 -v scale=0.1 < bench/seed.sql
+          npx tsx src/cli.ts collect \
+            --url "postgresql://postgres:postgres@127.0.0.1:54321/pgshape_bench" \
+            --out out.pgshape
+          npx tsx src/cli.ts hydrate \
+            --url "postgresql://postgres:postgres@127.0.0.1:54322/pgshape_bench" \
+            --schema bench/schema.sql \
+            --shape out.pgshape \
+            --verify-hook
+
+      - name: Run Week-2 PR Diff + Automatic HypoPG Index Synthesis on realistic Prisma & Drizzle PR
+        run: |
+          mkdir -p /tmp/pgshape-e2e
+          cat <<'EOF' > /tmp/pgshape-e2e/pr-orders.repo.ts
+          import { and, desc, eq } from 'drizzle-orm';
+
+          export async function findOrderByNumber(orderNumber: string) {
+            return prisma.order.findFirst({
+              where: { orderNumber },
+            });
+          }
+
+          export async function listActorAuditLogs(actorId: number) {
+            return db
+              .select({ id: auditLogs.id, action: auditLogs.action })
+              .from(auditLogs)
+              .where(eq(auditLogs.actorId, actorId))
+              .orderBy(desc(auditLogs.createdAt))
+              .limit(20);
+          }
+
+          export async function listSafeOrgOrders(orgId: number) {
+            return prisma.order.findMany({
+              where: { orgId, status: 'pending' },
+              orderBy: { createdAt: 'desc' },
+              take: 20,
+            });
+          }
+
+          export async function searchDynamic(filter: any) {
+            return prisma.order.findMany({ where: filter });
+          }
+          EOF
+
+          npx tsx src/cli.ts diff \
+            --url "postgresql://postgres:postgres@127.0.0.1:54322/pgshape_bench" \
+            --shape out.pgshape \
+            --pr-files /tmp/pgshape-e2e/pr-orders.repo.ts \
+            --comment-out pr_comment.md \
+            --json-out diff_report.json
+
+          node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync("diff_report.json", "utf8"));
+            if (r.totalQueries !== 4) throw new Error("Expected 4 queries, got " + r.totalQueries);
+            if (r.newSeqScans !== 2) throw new Error("Expected 2 newSeqScans, got " + r.newSeqScans);
+            if (r.unresolvable !== 1) throw new Error("Expected 1 unresolvable, got " + r.unresolvable);
+            if (!r.shouldFailCheck) throw new Error("Expected shouldFailCheck=true");
+            const critFixes = r.findings.filter(f => f.severity === "CRITICAL" && f.verifiedFix);
+            if (critFixes.length !== 2) throw new Error("Expected 2 HypoPG verified fixes, got " + critFixes.length);
+            console.log("WEEK2_E2E_ASSERTIONS_PASSED", critFixes.map(f => ({
+              sql: f.sql,
+              ddl: f.verifiedFix.candidate.ddl,
+              dropPct: f.verifiedFix.result.costReductionPct.toFixed(2)
+            })));
+          '
+
+      - name: Smoke-test local MCP stdio server (explain_query + suggest_verified_index)
+        run: |
+          printf '%s\n%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"explain_query","arguments":{"sql":"SELECT id FROM orders WHERE order_number = '\''ORD-1'\''"}}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"suggest_verified_index","arguments":{"sql":"SELECT id FROM orders WHERE order_number = '\''ORD-1'\''"}}}' \
+            | npx tsx src/cli.ts mcp \
+                --url "postgresql://postgres:postgres@127.0.0.1:54322/pgshape_bench" \
+                --shape out.pgshape \
+            > mcp_out.jsonl
+          cat mcp_out.jsonl
+          grep -q '"verified": true' mcp_out.jsonl
+          grep -q 'CREATE INDEX CONCURRENTLY' mcp_out.jsonl
+
+      - name: Publish sample PR comment to workflow summary
+        if: always()
+        run: |
+          if [ -f pr_comment.md ]; then
+            cat pr_comment.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Tear down Docker containers
+        if: always()
+        run: docker compose -f docker/docker-compose.yml down -v

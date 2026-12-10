@@ -2,8 +2,12 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { Client } from 'pg';
 import { formatScorecardMarkdown, runBenchmark } from './benchmark';
 import { collectPgShape } from './collector';
+import { diffPrAgainstMain } from './diff';
 import { explainDualPass } from './explainer';
+import { extractQueriesFromSource, type ExtractedQuery } from './extractor';
 import { hydrateShadow } from './hydrator';
+import { runMcpStdioServer } from './mcp';
+import { formatPrCommentMarkdown } from './reporter';
 import type { PgShapeV1 } from './schema';
 
 function parseFlags(args: string[]): Record<string, string | boolean> {
@@ -143,6 +147,63 @@ async function cmdBench(flags: Record<string, string | boolean>): Promise<void> 
   }
 }
 
+async function cmdDiff(flags: Record<string, string | boolean>): Promise<void> {
+  const url = requireStringFlag(flags, 'url');
+  const shapePath = requireStringFlag(flags, 'shape');
+  const prFilesRaw = requireStringFlag(flags, 'pr-files');
+  const baseFilesRaw = typeof flags['base-files'] === 'string' ? flags['base-files'] : '';
+  const commentOut = typeof flags['comment-out'] === 'string' ? flags['comment-out'] : undefined;
+  const jsonOut = typeof flags['json-out'] === 'string' ? flags['json-out'] : undefined;
+  const failOnCritical = Boolean(flags['fail-on-critical']);
+
+  const shape = JSON.parse(readFileSync(shapePath, 'utf8')) as PgShapeV1;
+
+  const extractList = (csv: string): ExtractedQuery[] => {
+    const out: ExtractedQuery[] = [];
+    for (const filePath of csv.split(',').map((s) => s.trim()).filter(Boolean)) {
+      const content = readFileSync(filePath, 'utf8');
+      out.push(...extractQueriesFromSource(filePath, content, shape));
+    }
+    return out;
+  };
+
+  const baseQueries = extractList(baseFilesRaw);
+  const prQueries = extractList(prFilesRaw);
+
+  const client = new Client({ connectionString: url });
+  await client.connect();
+  try {
+    const report = await diffPrAgainstMain(client, shape, baseQueries, prQueries);
+    const markdown = formatPrCommentMarkdown(report);
+    if (commentOut) {
+      writeFileSync(commentOut, markdown, 'utf8');
+    }
+    if (jsonOut) {
+      writeFileSync(jsonOut, JSON.stringify(report, null, 2), 'utf8');
+    }
+    console.log(markdown);
+    if (failOnCritical && report.shouldFailCheck) {
+      process.exitCode = 1;
+    }
+  } finally {
+    await client.end();
+  }
+}
+
+async function cmdMcp(flags: Record<string, string | boolean>): Promise<void> {
+  const url = requireStringFlag(flags, 'url');
+  const shapePath = requireStringFlag(flags, 'shape');
+  const shape = JSON.parse(readFileSync(shapePath, 'utf8')) as PgShapeV1;
+
+  const client = new Client({ connectionString: url });
+  await client.connect();
+  try {
+    await runMcpStdioServer({ client, shape });
+  } finally {
+    await client.end();
+  }
+}
+
 async function main(): Promise<void> {
   const [, , command, ...rest] = process.argv;
   const flags = parseFlags(rest);
@@ -160,9 +221,15 @@ async function main(): Promise<void> {
     case 'bench':
       await cmdBench(flags);
       break;
+    case 'diff':
+      await cmdDiff(flags);
+      break;
+    case 'mcp':
+      await cmdMcp(flags);
+      break;
     default:
       console.error(
-        'Usage: tsx src/cli.ts <collect|hydrate|explain|bench> [--url ...] [--truth ...] [--shadow ...]'
+        'Usage: tsx src/cli.ts <collect|hydrate|explain|bench|diff|mcp> [--url ...] [--shape ...]'
       );
       process.exitCode = 1;
   }
