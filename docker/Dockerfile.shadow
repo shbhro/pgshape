@@ -27,11 +27,13 @@ RUN (GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/boringsql/pg_r
     && make -C /tmp/pg_regresql USE_PGXS=1 install \
     && rm -rf /tmp/pg_regresql
 
-# Build and install HypoPG pinned strictly to HYPOPG_VERSION
+# Build and install HypoPG pinned strictly to HYPOPG_VERSION (with 0-row restored-stats patch)
+COPY hypopg-shadow-stats.patch /tmp/hypopg-shadow-stats.patch
 RUN GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "${HYPOPG_VERSION}" https://github.com/HypoPG/hypopg.git /tmp/hypopg \
+    && git -C /tmp/hypopg apply /tmp/hypopg-shadow-stats.patch \
     && make -C /tmp/hypopg USE_PGXS=1 \
     && make -C /tmp/hypopg USE_PGXS=1 install \
-    && rm -rf /tmp/hypopg
+    && rm -rf /tmp/hypopg /tmp/hypopg-shadow-stats.patch
 
 FROM postgres:${PG_MAJOR}-bookworm
 

@@ -1,0 +1,20 @@
+diff --git a/hypopg_index.c b/hypopg_index.c
+index 1111111..2222222 100644
+--- a/hypopg_index.c
++++ b/hypopg_index.c
+@@ -2146,6 +2146,14 @@ hypo_estimate_index(hypoIndex * entry, RelOptInfo *rel, Relation reln)
+ 	/*
+ 	 * Check that the user has enough permission to use the hypothetical index.
+ 	 */
+ 	hypo_check_table_access(entry->relid);
+ 
++	/* Respect restored pg_class catalog stats on 0-row shadow tables */
++	if (rel->tuples <= 0 && reln->rd_rel->reltuples > 0)
++	{
++		rel->tuples = (double) reln->rd_rel->reltuples;
++		if (rel->pages == 0 && reln->rd_rel->relpages > 0)
++			rel->pages = (BlockNumber) reln->rd_rel->relpages;
++	}
++
+ 	for (i = 0; i < entry->ncolumns; i++)
+ 		ind_avg_width += hypo_estimate_index_colsize(entry, i);

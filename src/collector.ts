@@ -273,12 +273,10 @@ export async function collectPgShape(
     plannerGucs[key as PlannerGucKey] = val;
   }
 
-  const [relsRes, idxRes, extRes, attrsRes] = await Promise.all([
-    client.query<RelationRow>(CATALOG_QUERIES.relations, [schemas]),
-    client.query<IndexRow>(CATALOG_QUERIES.indexes, [schemas]),
-    client.query<ExtStatRow>(CATALOG_QUERIES.extendedStats, [schemas]),
-    client.query<PgStatQueryRow>(CATALOG_QUERIES.attributes, [schemas]),
-  ]);
+  const relsRes = await client.query<RelationRow>(CATALOG_QUERIES.relations, [schemas]);
+  const idxRes = await client.query<IndexRow>(CATALOG_QUERIES.indexes, [schemas]);
+  const extRes = await client.query<ExtStatRow>(CATALOG_QUERIES.extendedStats, [schemas]);
+  const attrsRes = await client.query<PgStatQueryRow>(CATALOG_QUERIES.attributes, [schemas]);
 
   const indexesByTable = new Map<string, IndexStats[]>();
   for (const row of idxRes.rows) {
