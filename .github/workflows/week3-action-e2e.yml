@@ -1,8 +1,8 @@
-name: Week-3 Composite Action End-to-End Verification
+name: Composite Action End-to-End Verification
 
 on:
   push:
-    branches: [main, feat/week3-action-and-packaging]
+    branches: [main, feat/week4-design-partner-ready]
   pull_request:
   workflow_dispatch:
 
@@ -32,6 +32,7 @@ jobs:
         run: |
           docker run -d \
             --name pgshape-e2e-truth \
+            --tmpfs /var/lib/postgresql:rw,size=1g \
             --shm-size=1gb \
             -e POSTGRES_USER=postgres \
             -e POSTGRES_PASSWORD=postgres \
@@ -45,7 +46,7 @@ jobs:
             -c max_wal_size=2GB
 
           for i in $(seq 1 30); do
-            if docker exec pgshape-e2e-truth pg_isready -h 127.0.0.1 -U postgres -d pgshape_bench >/dev/null 2>&1; then
+            if docker exec pgshape-e2e-truth psql -h 127.0.0.1 -U postgres -d pgshape_bench -c 'SELECT 1' >/dev/null 2>&1; then
               break
             fi
             sleep 1
@@ -60,7 +61,7 @@ jobs:
 
           docker rm -f pgshape-e2e-truth
 
-      - name: Create realistic temporary PR git repository (indexed base -> regressed PR)
+      - name: Scenario 1 — Create regressed PR repo (indexed base -> unindexed PR queries)
         run: |
           PR_REPO="${RUNNER_TEMP}/sample-saas-repo"
           rm -rf "$PR_REPO"
@@ -104,20 +105,21 @@ jobs:
           git add .
           git commit -m "feat: add unindexed order_number and actor audit_logs queries"
 
-      - name: Run local composite action (uses ./ action.yml)
-        id: pgshape
+      - name: Scenario 1 — Run local composite action on regressed PR
+        id: pgshape-red
         uses: ./
         with:
           pgshape-file: ${{ runner.temp }}/prod.pgshape
           schema-file: bench/schema.sql
           pg-major: '18'
+          shadow-image: local
           base-ref: main
           head-ref: HEAD
           working-directory: ${{ runner.temp }}/sample-saas-repo
           fail-on-critical: 'false'
           post-comment: 'false'
 
-      - name: Assert composite action report and HypoPG fixes
+      - name: Scenario 1 — Assert CRITICAL regressions + 2 HypoPG-verified fixes
         run: |
           node -e '
             const fs = require("fs");
@@ -129,12 +131,62 @@ jobs:
             if (verified.length !== 2) throw new Error("Expected 2 HypoPG-verified CRITICAL fixes, got " + verified.length);
             if (!md.includes("<!-- pgshape-pr-comment -->")) throw new Error("Missing sticky comment marker");
             if (!md.includes("CREATE INDEX CONCURRENTLY")) throw new Error("Missing CREATE INDEX CONCURRENTLY DDL");
-            console.log("WEEK3_ACTION_E2E_PASSED", verified.map(f => ({
+            console.log("SCENARIO_1_RED_PASSED", verified.map(f => ({
               file: f.file,
               ddl: f.verifiedFix.candidate.ddl,
               dropPct: f.verifiedFix.result.costReductionPct.toFixed(2)
             })));
           '
         env:
-          REPORT_JSON: ${{ steps.pgshape.outputs.report-json }}
-          COMMENT_MD: ${{ steps.pgshape.outputs.comment-markdown }}
+          REPORT_JSON: ${{ steps.pgshape-red.outputs.report-json }}
+          COMMENT_MD: ${{ steps.pgshape-red.outputs.comment-markdown }}
+
+      - name: Scenario 2 — Commit PR migration adding both indexes and re-check
+        run: |
+          PR_REPO="${RUNNER_TEMP}/sample-saas-repo"
+          mkdir -p "$PR_REPO/prisma/migrations/20261210_fix_indexes"
+          cat <<'EOF' > "$PR_REPO/prisma/migrations/20261210_fix_indexes/migration.sql"
+          CREATE INDEX CONCURRENTLY idx_orders_order_number
+            ON public.orders (order_number);
+          CREATE INDEX CONCURRENTLY idx_audit_logs_actor_created
+            ON public.audit_logs (actor_id, created_at DESC);
+          EOF
+          cd "$PR_REPO"
+          git add .
+          git commit -m "fix: add covering indexes in PR migration"
+
+      - name: Scenario 2 — Run local composite action with PR migration replay
+        id: pgshape-green
+        uses: ./
+        with:
+          pgshape-file: ${{ runner.temp }}/prod.pgshape
+          schema-file: bench/schema.sql
+          pg-major: '18'
+          shadow-image: local
+          base-ref: main
+          head-ref: HEAD
+          working-directory: ${{ runner.temp }}/sample-saas-repo
+          fail-on-critical: 'true'
+          post-comment: 'false'
+
+      - name: Scenario 2 — Assert PR migration replay turns check GREEN
+        run: |
+          node -e '
+            const fs = require("fs");
+            const report = JSON.parse(fs.readFileSync(process.env.REPORT_JSON, "utf8"));
+            const md = fs.readFileSync(process.env.COMMENT_MD, "utf8");
+            if (report.shouldFailCheck) throw new Error("Expected shouldFailCheck=false after PR migration replay");
+            if (report.newSeqScans !== 0) throw new Error("Expected 0 newSeqScans, got " + report.newSeqScans);
+            if (report.regressions !== 0) throw new Error("Expected 0 regressions, got " + report.regressions);
+            if (!report.migrations || report.migrations.addedIndexes.length !== 2) {
+              throw new Error("Expected 2 addedIndexes in migration replay summary, got " + JSON.stringify(report.migrations));
+            }
+            if (!md.includes("PR Migrations Replayed")) throw new Error("Missing PR Migrations Replayed section in comment");
+            console.log("SCENARIO_2_GREEN_PASSED", {
+              totalQueries: report.totalQueries,
+              addedIndexes: report.migrations.addedIndexes.map(i => i.indexName + " (" + i.estimatedPages + " pages)")
+            });
+          '
+        env:
+          REPORT_JSON: ${{ steps.pgshape-green.outputs.report-json }}
+          COMMENT_MD: ${{ steps.pgshape-green.outputs.comment-markdown }}

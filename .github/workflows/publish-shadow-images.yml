@@ -2,8 +2,11 @@ name: Publish Shadow PostgreSQL Images (GHCR)
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
+    paths:
+      - 'docker/**'
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -13,6 +16,7 @@ permissions:
 jobs:
   publish-shadow:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -21,6 +25,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Compute lowercased GHCR owner
+        id: meta
+        run: |
+          OWNER_LC="$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          echo "owner_lc=${OWNER_LC}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -32,7 +42,74 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push pgshape-shadow:${{ matrix.pg_major }}
+      - name: Build local image for smoke test (PG ${{ matrix.pg_major }})
+        uses: docker/build-push-action@v6
+        with:
+          context: ./docker
+          file: ./docker/Dockerfile.shadow
+          load: true
+          push: false
+          build-args: |
+            PG_MAJOR=${{ matrix.pg_major }}
+            HYPOPG_VERSION=1.4.6
+          tags: pgshape-shadow-smoke:${{ matrix.pg_major }}
+          cache-from: type=gha,scope=pgshape-shadow-${{ matrix.pg_major }}
+          cache-to: type=gha,mode=max,scope=pgshape-shadow-${{ matrix.pg_major }}
+
+      - name: Smoke test preload order, stat restore, and patched HypoPG virtual index size
+        run: |
+          CONTAINER="pgshape-smoke-${{ matrix.pg_major }}-${{ github.run_id }}"
+          trap 'docker rm -f "$CONTAINER" >/dev/null 2>&1 || true' EXIT
+
+          docker run -d \
+            --name "$CONTAINER" \
+            --tmpfs /var/lib/postgresql:rw,size=256m \
+            --shm-size=256mb \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=pgshape_smoke \
+            "pgshape-shadow-smoke:${{ matrix.pg_major }}"
+
+          READY=0
+          for i in $(seq 1 30); do
+            if docker exec "$CONTAINER" psql -h 127.0.0.1 -U postgres -d pgshape_smoke -c 'SELECT 1' >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "Smoke container failed to accept TCP connections" >&2
+            docker logs "$CONTAINER" >&2 || true
+            exit 1
+          fi
+
+          PRELOAD="$(docker exec "$CONTAINER" psql -h 127.0.0.1 -U postgres -d pgshape_smoke -tAc 'SHOW session_preload_libraries;')"
+          echo "PG ${{ matrix.pg_major }} session_preload_libraries=${PRELOAD}"
+          echo "$PRELOAD" | grep -qE '^pg_regresql,\s*hypopg$'
+
+          HYPO_SIZE="$(docker exec "$CONTAINER" psql -h 127.0.0.1 -U postgres -d pgshape_smoke -v ON_ERROR_STOP=1 -tAc "
+            CREATE EXTENSION IF NOT EXISTS pg_regresql;
+            CREATE EXTENSION IF NOT EXISTS hypopg;
+            CREATE TABLE public.smoke_orders (id bigint, order_number varchar(32));
+            SELECT pg_restore_relation_stats(
+              'schemaname', 'public'::text,
+              'relname', 'smoke_orders'::text,
+              'relpages', 12000::integer,
+              'reltuples', 500000::real,
+              'relallvisible', 12000::integer
+            );
+            SELECT public.hypopg_relation_size(indexrelid)
+            FROM public.hypopg_create_index('CREATE INDEX ON public.smoke_orders (order_number)');
+          " | tail -n 1 | tr -d '[:space:]')"
+
+          echo "PG ${{ matrix.pg_major }} patched hypopg_relation_size=${HYPO_SIZE} bytes"
+          if [ -z "$HYPO_SIZE" ] || [ "$HYPO_SIZE" -le 1048576 ]; then
+            echo "ERROR: Expected patched HypoPG virtual index size > 1 MiB on 0-row hydrated table, got ${HYPO_SIZE}" >&2
+            exit 1
+          fi
+
+      - name: Push smoke-tested pgshape-shadow:${{ matrix.pg_major }} to GHCR
         uses: docker/build-push-action@v6
         with:
           context: ./docker
@@ -41,8 +118,12 @@ jobs:
           build-args: |
             PG_MAJOR=${{ matrix.pg_major }}
             HYPOPG_VERSION=1.4.6
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.description=PGShape 0-row Shadow PostgreSQL ${{ matrix.pg_major }} with pg_regresql and patched HypoPG 1.4.6
           tags: |
-            ghcr.io/${{ github.repository_owner }}/pgshape-shadow:${{ matrix.pg_major }}
-            ghcr.io/${{ github.repository_owner }}/pgshape-shadow:${{ matrix.pg_major }}-${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            ghcr.io/${{ steps.meta.outputs.owner_lc }}/pgshape-shadow:${{ matrix.pg_major }}
+            ghcr.io/${{ steps.meta.outputs.owner_lc }}/pgshape-shadow:${{ matrix.pg_major }}-${{ github.sha }}
+          cache-from: type=gha,scope=pgshape-shadow-${{ matrix.pg_major }}
+          cache-to: type=gha,mode=max,scope=pgshape-shadow-${{ matrix.pg_major }}

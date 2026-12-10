@@ -18,7 +18,7 @@ inputs:
     required: false
     default: '18'
   shadow-image:
-    description: 'Optional prebuilt shadow Docker image (e.g. ghcr.io/<owner>/pgshape-shadow:18). If omitted, builds locally from docker/Dockerfile.shadow.'
+    description: 'Prebuilt shadow Docker image. Defaults to ghcr.io/shbhro/pgshape-shadow:<pg-major> with local Dockerfile fallback. Set to "local" to force a local build.'
     required: false
     default: ''
   base-ref:
@@ -33,6 +33,14 @@ inputs:
     description: 'Directory of the git repository being checked.'
     required: false
     default: '.'
+  migrations-dir:
+    description: 'Optional custom directory containing PR SQL migrations (e.g. db/migrations).'
+    required: false
+    default: ''
+  replay-migrations:
+    description: 'Replay SQL migrations introduced by the PR on the 0-row shadow DB between base and PR evaluation.'
+    required: false
+    default: 'true'
   fail-on-critical:
     description: 'Fail the workflow step if a CRITICAL production-scale Seq Scan regression is found.'
     required: false
@@ -62,46 +70,92 @@ runs:
       with:
         node-version: '24'
 
-    - name: Build PGShape CLI
+    - name: Compute action dependency cache key
+      id: cache-key
       shell: bash
       run: |
-        npm ci --prefix "${{ github.action_path }}"
+        LOCK_HASH="$(sha256sum "${{ github.action_path }}/package-lock.json" | awk '{print $1}')"
+        echo "lock_hash=${LOCK_HASH}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore PGShape CLI node_modules cache
+      id: nm-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.action_path }}/node_modules
+        key: pgshape-nm-${{ runner.os }}-node24-${{ steps.cache-key.outputs.lock_hash }}
+
+    - name: Install and build PGShape CLI
+      shell: bash
+      run: |
+        if [ "${{ steps.nm-cache.outputs.cache-hit }}" != "true" ]; then
+          npm ci --prefix "${{ github.action_path }}"
+        fi
         npm run build --prefix "${{ github.action_path }}"
 
     - name: Prepare and start 0-row Shadow PostgreSQL container
+      id: start-shadow
       shell: bash
       run: |
-        IMAGE="${{ inputs.shadow-image }}"
-        if [ -z "$IMAGE" ]; then
-          IMAGE="pgshape-shadow-local:${{ inputs.pg-major }}"
-          docker build \
-            -f "${{ github.action_path }}/docker/Dockerfile.shadow" \
-            --build-arg "PG_MAJOR=${{ inputs.pg-major }}" \
-            --build-arg "HYPOPG_VERSION=1.4.6" \
-            -t "$IMAGE" \
-            "${{ github.action_path }}/docker"
-        else
+        PG_MAJOR="${{ inputs.pg-major }}"
+        REQUESTED_IMAGE="${{ inputs.shadow-image }}"
+        IMAGE=""
+
+        build_local_shadow() {
+          IMAGE="pgshape-shadow-local:${PG_MAJOR}"
+          if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+            docker build \
+              -f "${{ github.action_path }}/docker/Dockerfile.shadow" \
+              --build-arg "PG_MAJOR=${PG_MAJOR}" \
+              --build-arg "HYPOPG_VERSION=1.4.6" \
+              -t "$IMAGE" \
+              "${{ github.action_path }}/docker"
+          fi
+        }
+
+        if [ "$REQUESTED_IMAGE" = "local" ]; then
+          build_local_shadow
+        elif [ -n "$REQUESTED_IMAGE" ]; then
+          IMAGE="$REQUESTED_IMAGE"
           docker pull "$IMAGE"
+        else
+          DEFAULT_IMAGE="ghcr.io/shbhro/pgshape-shadow:${PG_MAJOR}"
+          if docker pull "$DEFAULT_IMAGE"; then
+            IMAGE="$DEFAULT_IMAGE"
+          else
+            echo "::notice::Could not pull ${DEFAULT_IMAGE}; falling back to local Dockerfile.shadow build."
+            build_local_shadow
+          fi
         fi
 
-        docker rm -f pgshape-action-shadow >/dev/null 2>&1 || true
+        CONTAINER_NAME="pgshape-shadow-${{ github.run_id }}-${{ github.run_attempt }}-${RANDOM}"
+        echo "container_name=${CONTAINER_NAME}" >> "$GITHUB_OUTPUT"
+
         docker run -d \
-          --name pgshape-action-shadow \
+          --name "$CONTAINER_NAME" \
+          --tmpfs /var/lib/postgresql:rw,size=512m \
           --shm-size=512mb \
           -e POSTGRES_USER=postgres \
           -e POSTGRES_PASSWORD=postgres \
           -e POSTGRES_DB=pgshape_shadow \
-          -p 127.0.0.1:54329:5432 \
+          -p 127.0.0.1::5432 \
           "$IMAGE"
 
+        HOST_PORT="$(docker port "$CONTAINER_NAME" 5432/tcp | head -n 1 | awk -F: '{print $NF}')"
+        if [ -z "$HOST_PORT" ]; then
+          echo "Failed to resolve mapped host port for ${CONTAINER_NAME}" >&2
+          docker logs "$CONTAINER_NAME" >&2 || true
+          exit 1
+        fi
+        echo "host_port=${HOST_PORT}" >> "$GITHUB_OUTPUT"
+
         for i in $(seq 1 30); do
-          if docker exec pgshape-action-shadow pg_isready -h 127.0.0.1 -U postgres -d pgshape_shadow >/dev/null 2>&1; then
+          if docker exec "$CONTAINER_NAME" psql -h 127.0.0.1 -U postgres -d pgshape_shadow -c 'SELECT 1' >/dev/null 2>&1; then
             exit 0
           fi
           sleep 1
         done
-        echo "Shadow Postgres container failed to become ready in 30s" >&2
-        docker logs pgshape-action-shadow >&2
+        echo "Shadow Postgres container ${CONTAINER_NAME} failed to accept TCP connections in 30s" >&2
+        docker logs "$CONTAINER_NAME" >&2 || true
         exit 1
 
     - name: Hydrate 0-row Shadow DB and run PR query-plan check
@@ -112,28 +166,51 @@ runs:
         GITHUB_REPOSITORY: ${{ github.repository }}
         GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
       run: |
-        SHADOW_URL="postgresql://postgres:postgres@127.0.0.1:54329/pgshape_shadow"
-        COMMENT_OUT="${RUNNER_TEMP}/pgshape-pr-comment.md"
-        JSON_OUT="${RUNNER_TEMP}/pgshape-diff.json"
+        HOST_PORT="${{ steps.start-shadow.outputs.host_port }}"
+        SHADOW_URL="postgresql://postgres:postgres@127.0.0.1:${HOST_PORT}/pgshape_shadow"
+        RUN_TAG="${{ github.run_id }}-${{ github.run_attempt }}-${RANDOM}"
+        COMMENT_OUT="${RUNNER_TEMP}/pgshape-pr-comment-${RUN_TAG}.md"
+        JSON_OUT="${RUNNER_TEMP}/pgshape-diff-${RUN_TAG}.json"
 
         echo "report_json=${JSON_OUT}" >> "$GITHUB_OUTPUT"
         echo "comment_md=${COMMENT_OUT}" >> "$GITHUB_OUTPUT"
 
+        WORKDIR="${{ inputs.working-directory }}"
+        BASE_REF="${{ inputs.base-ref }}"
+        SCHEMA_FILE="${{ inputs.schema-file }}"
+        HYDRATE_SCHEMA="$SCHEMA_FILE"
+
+        # If schema-file exists at BASE_REF inside working-directory, hydrate from BASE_REF first
+        # so base queries run against base schema before PR migrations are replayed.
+        SCHEMA_REL="${SCHEMA_FILE#./}"
+        if git -C "$WORKDIR" cat-file -e "${BASE_REF}:${SCHEMA_REL}" 2>/dev/null; then
+          BASE_SCHEMA_TMP="${RUNNER_TEMP}/pgshape-base-schema-${RUN_TAG}.sql"
+          git -C "$WORKDIR" show "${BASE_REF}:${SCHEMA_REL}" > "$BASE_SCHEMA_TMP"
+          HYDRATE_SCHEMA="$BASE_SCHEMA_TMP"
+        fi
+
         node "${{ github.action_path }}/dist/cli.js" hydrate \
           --url "$SHADOW_URL" \
-          --schema "${{ inputs.schema-file }}" \
+          --schema "$HYDRATE_SCHEMA" \
           --shape "${{ inputs.pgshape-file }}" \
           --verify-hook
 
         FLAGS=(
           --url "$SHADOW_URL"
           --shape "${{ inputs.pgshape-file }}"
-          --base-ref "${{ inputs.base-ref }}"
+          --schema "$HYDRATE_SCHEMA"
+          --base-ref "$BASE_REF"
           --head-ref "${{ inputs.head-ref }}"
-          --cwd "${{ inputs.working-directory }}"
+          --cwd "$WORKDIR"
           --comment-out "$COMMENT_OUT"
           --json-out "$JSON_OUT"
         )
+        if [ -n "${{ inputs.migrations-dir }}" ]; then
+          FLAGS+=(--migrations-dir "${{ inputs.migrations-dir }}")
+        fi
+        if [ "${{ inputs.replay-migrations }}" = "false" ]; then
+          FLAGS+=(--no-replay-migrations)
+        fi
         if [ "${{ inputs.fail-on-critical }}" = "true" ]; then
           FLAGS+=(--fail-on-critical)
         fi
@@ -150,5 +227,13 @@ runs:
           cat "$COMMENT_OUT" >> "$GITHUB_STEP_SUMMARY"
         fi
 
-        docker rm -f pgshape-action-shadow >/dev/null 2>&1 || true
         exit $CHECK_EXIT
+
+    - name: Clean up Shadow PostgreSQL container
+      if: always()
+      shell: bash
+      run: |
+        CONTAINER_NAME="${{ steps.start-shadow.outputs.container_name }}"
+        if [ -n "$CONTAINER_NAME" ]; then
+          docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+        fi

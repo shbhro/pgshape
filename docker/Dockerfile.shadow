@@ -1,10 +1,12 @@
 ARG PG_MAJOR=18
 ARG HYPOPG_VERSION=1.4.6
+ARG PG_REGRESQL_REF=main
 
 FROM postgres:${PG_MAJOR}-bookworm AS builder
 
 ARG PG_MAJOR=18
 ARG HYPOPG_VERSION=1.4.6
+ARG PG_REGRESQL_REF=main
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -13,14 +15,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     postgresql-server-dev-${PG_MAJOR} \
     && rm -rf /var/lib/apt/lists/*
 
-# Build and install pg_regresql (tries standalone repo first, falls back to boringsql/regresql monorepo)
-RUN (GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/boringsql/pg_regresql.git /tmp/pg_regresql \
-    || (GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/boringsql/regresql.git /tmp/regresql \
+# Build and install pg_regresql pinned to PG_REGRESQL_REF (supports branch, tag, or commit SHA; tries standalone repo first, falls back to boringsql/regresql)
+RUN (mkdir -p /tmp/pg_regresql \
+      && git -C /tmp/pg_regresql init -q \
+      && git -C /tmp/pg_regresql remote add origin https://github.com/boringsql/pg_regresql.git \
+      && GIT_TERMINAL_PROMPT=0 git -C /tmp/pg_regresql fetch --depth 1 origin "${PG_REGRESQL_REF}" \
+      && git -C /tmp/pg_regresql checkout -q FETCH_HEAD \
+    || (rm -rf /tmp/pg_regresql /tmp/regresql \
+        && mkdir -p /tmp/regresql \
+        && git -C /tmp/regresql init -q \
+        && git -C /tmp/regresql remote add origin https://github.com/boringsql/regresql.git \
+        && (GIT_TERMINAL_PROMPT=0 git -C /tmp/regresql fetch --depth 1 origin "${PG_REGRESQL_REF}" \
+            || GIT_TERMINAL_PROMPT=0 git -C /tmp/regresql fetch --depth 1 origin HEAD) \
+        && git -C /tmp/regresql checkout -q FETCH_HEAD \
         && CONTROL_FILE="$(find /tmp/regresql -name 'pg_regresql.control' | head -n 1)" \
         && test -n "$CONTROL_FILE" \
         && EXT_DIR="$(dirname "$CONTROL_FILE")" \
         && test -f "$EXT_DIR/Makefile" \
-        && rm -rf /tmp/pg_regresql \
         && mv "$EXT_DIR" /tmp/pg_regresql \
         && rm -rf /tmp/regresql)) \
     && make -C /tmp/pg_regresql USE_PGXS=1 \
