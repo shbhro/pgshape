@@ -55,6 +55,8 @@ describe('Task 3: Catalog Collector (collector.ts)', () => {
       'pg_statistic_ext',
       'pg_namespace',
       'pg_constraint',
+      'pg_am',
+      'unnest',
     ]);
     const forbiddenTables = [
       'organizations',
@@ -72,6 +74,8 @@ describe('Task 3: Catalog Collector (collector.ts)', () => {
     for (const sql of allQueries) {
       // Must NEVER query raw pg_statistic (requires superuser, breaks on RDS/Supabase)
       expect(sql).not.toMatch(/\bpg_statistic\b(?!_ext)/i);
+      // Must NEVER query pg_get_indexdef (prevents partial-index WHERE literals from entering .pgshape)
+      expect(sql).not.toMatch(/\bpg_get_indexdef\b/i);
 
       // Must NEVER touch any user table
       for (const userTable of forbiddenTables) {
@@ -164,7 +168,11 @@ describe('Task 3: Catalog Collector (collector.ts)', () => {
                 relallvisible: 0,
                 indisunique: false,
                 indisprimary: false,
-                indexdef: 'CREATE INDEX idx_users_org_id ON public.users USING btree (org_id)',
+                index_method: 'btree',
+                is_partial: true,
+                is_expression: false,
+                key_columns: ['org_id'],
+                include_columns: ['email'],
               },
             ] as unknown as T[],
           };
@@ -223,6 +231,12 @@ describe('Task 3: Catalog Collector (collector.ts)', () => {
 
     expect(usersRel.extended_stats_present).toEqual(['users_org_role_ndistinct']);
     expect(usersRel.indexes).toHaveLength(1);
+    expect(usersRel.indexes[0].indexdef).toBeUndefined();
+    expect(usersRel.indexes[0].method).toBe('btree');
+    expect(usersRel.indexes[0].key_columns).toEqual(['org_id']);
+    expect(usersRel.indexes[0].include_columns).toEqual(['email']);
+    expect(usersRel.indexes[0].is_partial).toBe(true);
+    expect(usersRel.indexes[0].is_expression).toBe(false);
     expect(usersRel.attributes).toHaveLength(1);
     expect(usersRel.attributes[0].scrub_tier).toBe('tier2_synthetic');
     expect(JSON.stringify(shape)).not.toContain('secret.com');

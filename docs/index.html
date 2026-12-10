@@ -492,20 +492,20 @@ node /tmp/pgshape/dist/cli.js collect \
 
         <div class="card">
           <div class="step-num">STEP 2 · 60-SEC AUDIT</div>
-          <h3>Verify Zero PII</h3>
+          <h3>Verify Both Artifacts</h3>
           <div class="copy-wrap">
-            <button class="copy-btn" data-copy="jq '[.relations[] | .relname as $t | .attributes[] | select(.scrub_tier == &quot;tier1_exact&quot;) | {table: $t, col: .attname, type: .udt_name, vals: .most_common_vals}]' db/prod.pgshape">Copy</button>
-            <pre># Primary audit: exact retained values
-# (only booleans under strict default)
+            <button class="copy-btn" data-copy="jq '[.relations[] | .relname as $t | .attributes[] | select(.scrub_tier == &quot;tier1_exact&quot;) | {table: $t, col: .attname, vals: .most_common_vals}]' db/prod.pgshape&#10;grep -niE '(CREATE TYPE .+ AS ENUM|WHERE |CHECK \(|DEFAULT '\''|CREATE POLICY)' db/schema.sql">Copy</button>
+            <pre># 1. Audit prod.pgshape (only bools in
+#    tier1_exact; no raw indexdef SQL)
 jq '[.relations[] | .relname as $t
   | .attributes[]
   | select(.scrub_tier == "tier1_exact")
   | {table: $t, col: .attname, vals: .most_common_vals}]' \
   db/prod.pgshape
 
-# Spot check (must return 0 matches)
-grep -iE '(@gmail|\+880)' \
-  db/prod.pgshape</pre>
+# 2. Review DDL literals in schema.sql
+grep -niE '(ENUM|WHERE |DEFAULT '\''|POLICY)' \
+  db/schema.sql</pre>
           </div>
         </div>
 

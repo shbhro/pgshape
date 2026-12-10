@@ -72,9 +72,32 @@ export const CATALOG_QUERIES = {
       ic.relallvisible::int AS relallvisible,
       i.indisunique,
       i.indisprimary,
-      pg_catalog.pg_get_indexdef(i.indexrelid) AS indexdef
+      am.amname AS index_method,
+      (i.indpred IS NOT NULL) AS is_partial,
+      (i.indexprs IS NOT NULL) AS is_expression,
+      COALESCE(
+        (
+          SELECT pg_catalog.array_agg(a.attname ORDER BY ord.n)
+          FROM pg_catalog.unnest(i.indkey::int2[]) WITH ORDINALITY AS ord(attnum, n)
+          JOIN pg_catalog.pg_attribute a
+            ON a.attrelid = i.indrelid AND a.attnum = ord.attnum
+          WHERE ord.n <= i.indnkeyatts AND ord.attnum > 0
+        ),
+        ARRAY[]::text[]
+      ) AS key_columns,
+      COALESCE(
+        (
+          SELECT pg_catalog.array_agg(a.attname ORDER BY ord.n)
+          FROM pg_catalog.unnest(i.indkey::int2[]) WITH ORDINALITY AS ord(attnum, n)
+          JOIN pg_catalog.pg_attribute a
+            ON a.attrelid = i.indrelid AND a.attnum = ord.attnum
+          WHERE ord.n > i.indnkeyatts AND ord.attnum > 0
+        ),
+        ARRAY[]::text[]
+      ) AS include_columns
     FROM pg_catalog.pg_index i
     JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+    JOIN pg_catalog.pg_am am ON am.oid = ic.relam
     JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
     JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace
     WHERE n.nspname = ANY($1::text[])
@@ -246,7 +269,11 @@ interface IndexRow {
   relallvisible: number;
   indisunique: boolean;
   indisprimary: boolean;
-  indexdef: string;
+  index_method?: string;
+  is_partial?: boolean;
+  is_expression?: boolean;
+  key_columns?: string[] | string | null;
+  include_columns?: string[] | string | null;
 }
 
 interface ExtStatRow {
@@ -411,6 +438,8 @@ export async function collectPgShape(
       const indexKey = makeLookupKey(row.schemaname, row.indexname);
       const exprAttrs = exprAttrsByIndex.get(indexKey);
       const list = indexesByTable.get(tableKey) ?? [];
+      const keyCols = parsePgArrayLiteral(row.key_columns) ?? [];
+      const includeCols = parsePgArrayLiteral(row.include_columns) ?? [];
       list.push({
         indexname: row.indexname,
         relpages: Number(row.relpages),
@@ -418,7 +447,11 @@ export async function collectPgShape(
         relallvisible: Number(row.relallvisible),
         indisunique: Boolean(row.indisunique),
         indisprimary: Boolean(row.indisprimary),
-        indexdef: row.indexdef,
+        ...(row.index_method ? { method: row.index_method } : {}),
+        key_columns: keyCols,
+        include_columns: includeCols,
+        is_partial: Boolean(row.is_partial),
+        is_expression: Boolean(row.is_expression),
         ...(exprAttrs && exprAttrs.length > 0 ? { expression_attributes: exprAttrs } : {}),
       });
       indexesByTable.set(tableKey, list);

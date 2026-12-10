@@ -85,6 +85,12 @@ export interface IndexStats {
   relallvisible: number;
   indisunique: boolean;
   indisprimary: boolean;
+  method?: string;
+  key_columns?: string[];
+  include_columns?: string[];
+  is_partial?: boolean;
+  is_expression?: boolean;
+  /** @deprecated Omitted by collector (v0.1.2+) so partial-index WHERE literals cannot enter .pgshape. */
   indexdef?: string;
   expression_attributes?: AttributeStats[];
 }

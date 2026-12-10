@@ -64,7 +64,10 @@ function isAlreadyCoveredByIndex(rel: RelationStats, candidateCols: string[]): b
   const candBare = normalizedCand.map((c) => c.replace(/\s+(?:asc|desc)$/, ''));
 
   for (const idx of rel.indexes) {
-    const existing = parseLeadingIndexCols(idx.indexdef);
+    const existing =
+      idx.key_columns && idx.key_columns.length > 0
+        ? idx.key_columns.map((c) => c.replace(/"/g, '').trim().toLowerCase().replace(/\s+/g, ' '))
+        : parseLeadingIndexCols(idx.indexdef);
     if (existing.length < normalizedCand.length) continue;
     let matches = true;
     for (let i = 0; i < normalizedCand.length; i++) {

@@ -62,9 +62,9 @@ Measured across a 50-query multi-tenant SaaS benchmark (35% whale-tenant skew, 9
 - **Tier 1 Coarsened (`date`, `timestamp`, `timestamptz`):** Histogram bounds coarsened to hour/day buckets, deduplicated strictly ascending (`infinity`/`-infinity` handled safely).
 - **Tier 2 Synthetic (`text`, `varchar(N)`, `uuid`, `bigint`, `int4`, `int2`, `numeric`, `inet`, `bytea`, `time`, `timetz`, `interval`, `macaddr`, `money`, `oid`, `bit`, `varbit`):** 100% of raw values are stripped and replaced with PG-type-valid, `atttypmod`-bounded, collation-safe MCV-disjoint ascending tokens (`__pgshape_mcv_001`, `1000001`, `00000000-0000-0000-0000-000000000001`, `192.0.2.1`) while preserving exact `most_common_freqs`, `n_distinct`, `null_frac`, `avg_width`, and `correlation`.
 - **Tier 3 Dropped (`jsonb`, `json`, `vector`, `tsvector`, `xml`, arrays, ranges, composites, checked domains, unknown UDTs):** MCVs and histograms dropped completely; scalar column width/null fraction retained.
+- **Predicate-Free Index Metadata:** Exports only structured index metadata (`method`, `key_columns`, `include_columns`, `is_partial`, `is_expression`) — never calls `pg_get_indexdef()`, so partial-index `WHERE` literals cannot enter `.pgshape`.
 - **RLS Self-Check:** Checks `row_security_active(c.oid)` and emits `MISSING_STATS_DUE_TO_RLS` + `LOW` confidence whenever a non-`BYPASSRLS` role cannot see `pg_stats`.
-
-See the [60-Second CTO Zero-PII Audit Protocol](docs/DESIGN_PARTNER_KIT.md#3-cto--security-team-60-second-zero-pii-audit-protocol) for copy-paste `jq` / `grep` checks.
+- **Two Artifacts Leave Your VPC:** Remember that CI receives both `db/prod.pgshape` (collected by PGShape) and `db/schema.sql` (`pg_dump --schema-only`, which includes DDL-level literals such as enum labels or partial-index `WHERE` clauses). Review both using the [60-Second CTO Zero-PII Audit Protocol](docs/DESIGN_PARTNER_KIT.md#3-cto--security-team-60-second-zero-pii-audit-protocol-both-artifacts).
 
 ---
 

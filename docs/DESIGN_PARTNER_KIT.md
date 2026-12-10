@@ -66,9 +66,11 @@ node /tmp/pgshape/dist/cli.js collect \
 
 ---
 
-## 3. CTO / Security Team 60-Second Zero-PII Audit Protocol
+## 3. CTO / Security Team 60-Second Zero-PII Audit Protocol (Both Artifacts)
 
-Before committing `db/prod.pgshape` (or storing it as a private GitHub Actions artifact), run these four commands to verify that **0 bytes of customer PII** exist in the file:
+**Two files leave your VPC for CI:** `db/prod.pgshape` (collected by PGShape) and `db/schema.sql` (exported by `pg_dump --schema-only`). Review **both** before committing or uploading:
+
+### A. Audit `db/prod.pgshape` (PGShape catalog snapshot)
 
 ```bash
 # 1. Confirm file size is tiny (typically 20 KB - 150 KB, zero row payloads)
@@ -77,15 +79,31 @@ ls -lh db/prod.pgshape
 # 2. Primary audit: inspect EVERY tier1_exact column (under strict default, only booleans appear)
 jq '[.relations[] | .relname as $t | .attributes[] | select(.scrub_tier == "tier1_exact") | {table: $t, col: .attname, type: .udt_name, vals: .most_common_vals}]' db/prod.pgshape
 
-# 3. Inspect scrub tier breakdown across all columns
+# 3. Confirm indexes contain structured metadata only (no raw indexdef / WHERE SQL)
+jq '[.relations[].indexes[] | has("indexdef")] | any' db/prod.pgshape
+# Must print: false
+
+# 4. Inspect scrub tier breakdown across all columns
 jq '[.relations[].attributes[].scrub_tier] | group_by(.) | map({tier: .[0], count: length})' db/prod.pgshape
 
-# 4. Spot check: search for known email domains, phones, or IDs (must return exit code 1 / 0 matches)
+# 5. Spot check: search for known email domains, phones, or IDs (must return exit code 1 / 0 matches)
 grep -iE '(@gmail\.com|@yourcustomer\.com|\+880|\+1-[0-9]{3}|[0-9]{3}-[0-9]{2}-[0-9]{4})' db/prod.pgshape
 ```
 
-**What you will see (under strict default):**
+### B. Audit `db/schema.sql` (`pg_dump --schema-only` output)
+
+PGShape never copies table rows, **but `pg_dump --schema-only` includes schema-level literals** written into your DDL (such as `CREATE TYPE ... AS ENUM (...)`, partial-index `WHERE` clauses, `CHECK`/`DEFAULT` constants, and `CREATE POLICY` rules). Review `db/schema.sql` before it leaves your VPC:
+
+```bash
+# Inspect all schema-level literals in db/schema.sql (enums, partial-index WHEREs, CHECKs, DEFAULTs, RLS policies)
+grep -niE '(CREATE TYPE .+ AS ENUM|WHERE |CHECK \(|DEFAULT '\''|CREATE POLICY)' db/schema.sql
+```
+
+If your schema contains sensitive literal values inside an enum or partial-index `WHERE` clause, redact or replace those literals in the CI copy of `db/schema.sql` (or keep both files in a private repo/artifact) before pushing.
+
+**What you will see in `db/prod.pgshape` (under strict default):**
 - **Only `bool` columns** appear in `tier1_exact` unless you explicitly opted in via `--allow-exact-columns` / `--allow-exact-enums`.
+- **Indexes contain structured metadata only** (`method`, `key_columns`, `include_columns`, `is_partial`, `is_expression`) — `pg_get_indexdef()` is never queried or exported, so partial-index `WHERE` literals cannot enter `prod.pgshape`.
 - Every `text`, `varchar`, `uuid`, `bigint`, `int2`, `int4`, `numeric`, `inet`, `bytea`, and sensitive column (`id`, `*_id`, `*Id`, `ssn`, `pin`, `age`, `dob`, `score`, `zip`, `year`, `birth`, `cvv`, `last4`, `salary`, `income`, `tax`, `phone`, `account`, `tenant`, `org`, `user`, `customer`) is `tier2_synthetic` — replaced with synthetic ascending tokens (`__pgshape_mcv_001`, `1000001`, `00000000-0000-0000-0000-000000000001`, `192.0.2.1`).
 - Every `pg_enum` (unless opted in), `jsonb`, `json`, `vector`, `tsvector`, `xml`, array, range, composite, or checked-domain column is `tier3_dropped` — `most_common_vals` and `histogram_bounds` are `null`.
 
