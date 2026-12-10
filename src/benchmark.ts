@@ -11,7 +11,7 @@ import {
 } from './explainer.js';
 import { hydrateShadow, type HydrationReport } from './hydrator.js';
 import { computeConfidence, type ConfidenceBadge } from './parameterizer.js';
-import type { PgShapeV1 } from './schema.js';
+import type { AttributeStats, PgShapeV1 } from './schema.js';
 
 export type QueryCategory = 'A' | 'B' | 'C' | 'D' | 'E';
 
@@ -131,33 +131,42 @@ export function auditZeroPiiLeaks(shape: PgShapeV1, forbiddenValues: string[]): 
     }
   }
 
-  // Structural check across all scrubbed Tier-2 and Tier-3 attributes
+  const auditAttribute = (colId: string, attr: AttributeStats): void => {
+    if (attr.scrub_tier === 'tier3_dropped') {
+      if (attr.most_common_vals !== null || attr.histogram_bounds !== null) {
+        leaks.push(`structural:tier3_non_null(${colId})`);
+      }
+      return;
+    }
+
+    if (attr.scrub_tier === 'tier2_synthetic') {
+      const allVals = [
+        ...(attr.most_common_vals ?? []),
+        ...(attr.histogram_bounds ?? []),
+      ];
+      const effectiveUdt =
+        attr.typtype === 'd' && attr.base_udt_name ? attr.base_udt_name : attr.udt_name;
+      for (const v of allVals) {
+        for (const pat of RAW_PII_STRUCTURAL_PATTERNS) {
+          if (pat.regex.test(v)) {
+            leaks.push(`structural:${pat.label}(${colId}=${v})`);
+          }
+        }
+        if (effectiveUdt === 'int8' && /^\d+$/.test(v) && BigInt(v) < 1_000_000n) {
+          leaks.push(`structural:raw_int8_id(${colId}=${v})`);
+        }
+      }
+    }
+  };
+
+  // Structural check across all scrubbed Tier-2 and Tier-3 attributes (including expression indexes)
   for (const rel of shape.relations) {
     for (const attr of rel.attributes) {
-      const colId = `${rel.schemaname}.${rel.relname}.${attr.attname}`;
-
-      if (attr.scrub_tier === 'tier3_dropped') {
-        if (attr.most_common_vals !== null || attr.histogram_bounds !== null) {
-          leaks.push(`structural:tier3_non_null(${colId})`);
-        }
-        continue;
-      }
-
-      if (attr.scrub_tier === 'tier2_synthetic') {
-        const allVals = [
-          ...(attr.most_common_vals ?? []),
-          ...(attr.histogram_bounds ?? []),
-        ];
-        for (const v of allVals) {
-          for (const pat of RAW_PII_STRUCTURAL_PATTERNS) {
-            if (pat.regex.test(v)) {
-              leaks.push(`structural:${pat.label}(${colId}=${v})`);
-            }
-          }
-          if (attr.udt_name === 'int8' && /^\d+$/.test(v) && BigInt(v) < 1_000_000n) {
-            leaks.push(`structural:raw_int8_id(${colId}=${v})`);
-          }
-        }
+      auditAttribute(`${rel.schemaname}.${rel.relname}.${attr.attname}`, attr);
+    }
+    for (const idx of rel.indexes ?? []) {
+      for (const exprAttr of idx.expression_attributes ?? []) {
+        auditAttribute(`${rel.schemaname}.${idx.indexname}.${exprAttr.attname}`, exprAttr);
       }
     }
   }

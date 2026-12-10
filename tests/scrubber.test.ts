@@ -1,13 +1,20 @@
 import { describe, expect, it } from 'vitest';
+import { auditZeroPiiLeaks } from '../src/benchmark';
 import {
   PLANNER_GUC_KEYS,
+  comparePgValues,
   validatePgShape,
   type AttributeStats,
   type PgShapeV1,
   type PlannerGucs,
   type RawPgStatRow,
 } from '../src/schema';
-import { SENSITIVE_COLUMN_DENY_REGEX, scrubAttribute } from '../src/scrubber';
+import {
+  SENSITIVE_COLUMN_DENY_REGEX,
+  isSensitiveColumnName,
+  normalizeMcvFreqs,
+  scrubAttribute,
+} from '../src/scrubber';
 
 function makeValidGucs(): PlannerGucs {
   return {
@@ -754,6 +761,467 @@ describe('PGShape v1 Data Model & Type-Tiered Zero-PII Scrubber', () => {
       const errors = validatePgShape(makeShape([badNullFrac]));
       expect(errors.some((e) => /null_frac/i.test(e))).toBe(true);
       expect(errors.some((e) => /length >= 2/i.test(e))).toBe(true);
+    });
+  });
+
+  describe('8. Week-4 Hardening: B2B IDs, infinity, negative scale, collation, domains, specialized UDTs & normalization', () => {
+    it('forces small B2B org_id / orgId / userId / id to tier2_synthetic while keeping is_valid / paid / grid / status_code in tier1_exact', () => {
+      expect(isSensitiveColumnName('org_id')).toBe(true);
+      expect(isSensitiveColumnName('orgId')).toBe(true);
+      expect(isSensitiveColumnName('userId')).toBe(true);
+      expect(isSensitiveColumnName('companyId')).toBe(true);
+      expect(isSensitiveColumnName('id')).toBe(true);
+      expect(isSensitiveColumnName('tenant_id')).toBe(true);
+      expect(isSensitiveColumnName('user_pin')).toBe(true);
+
+      expect(isSensitiveColumnName('is_valid')).toBe(false);
+      expect(isSensitiveColumnName('paid')).toBe(false);
+      expect(isSensitiveColumnName('grid')).toBe(false);
+      expect(isSensitiveColumnName('status_code')).toBe(false);
+
+      for (const colName of ['org_id', 'orgId', 'userId', 'id']) {
+        const scrubbed = scrubAttribute(
+          makeRawRow({
+            attname: colName,
+            data_type: 'integer',
+            udt_name: 'int4',
+            n_distinct: 10,
+            most_common_vals: ['1', '2', '3'],
+            most_common_freqs: [0.5, 0.3, 0.1],
+            histogram_bounds: ['4', '7', '10'],
+          })
+        );
+        expect(scrubbed.scrub_tier).toBe('tier2_synthetic');
+        expect(scrubbed.most_common_vals).toEqual(['100001', '100002', '100003']);
+        expect(validatePgShape(makeShape([scrubbed]))).toEqual([]);
+      }
+
+      for (const safeCol of ['is_valid', 'paid', 'grid', 'status_code']) {
+        const scrubbed = scrubAttribute(
+          makeRawRow({
+            attname: safeCol,
+            data_type: 'integer',
+            udt_name: 'int4',
+            n_distinct: 10,
+            most_common_vals: ['1', '2'],
+            most_common_freqs: [0.6, 0.3],
+            histogram_bounds: ['3', '5', '9'],
+          })
+        );
+        expect(scrubbed.scrub_tier).toBe('tier1_exact');
+        expect(scrubbed.most_common_vals).toEqual(['1', '2']);
+        expect(validatePgShape(makeShape([scrubbed]))).toEqual([]);
+      }
+    });
+
+    it('preserves -infinity and infinity on timestamptz/date and passes validatePgShape', () => {
+      const scrubbed = scrubAttribute(
+        makeRawRow({
+          attname: 'expires_at',
+          data_type: 'timestamp with time zone',
+          udt_name: 'timestamptz',
+          most_common_vals: ['Infinity'],
+          most_common_freqs: [0.2],
+          histogram_bounds: [
+            '-INFINITY',
+            '2026-01-10 08:14:22+00',
+            '2026-06-15 14:40:00+00',
+          ],
+        })
+      );
+
+      expect(scrubbed.scrub_tier).toBe('tier1_coarsened');
+      expect(scrubbed.most_common_vals).toEqual(['infinity']);
+      expect(scrubbed.histogram_bounds).toEqual([
+        '-infinity',
+        '2026-01-10T08:00:00Z',
+        '2026-06-15T15:00:00Z',
+      ]);
+      expect(validatePgShape(makeShape([scrubbed]))).toEqual([]);
+
+      const withBothInf = scrubAttribute(
+        makeRawRow({
+          attname: 'valid_until',
+          data_type: 'date',
+          udt_name: 'date',
+          most_common_vals: null,
+          most_common_freqs: null,
+          histogram_bounds: ['-infinity', '2026-01-01', 'infinity'],
+        })
+      );
+      expect(withBothInf.histogram_bounds).toEqual(['-infinity', '2026-01-01', 'infinity']);
+      expect(validatePgShape(makeShape([withBothInf]))).toEqual([]);
+    });
+
+    it('handles numeric(5, -2) negative scale with strictly ascending multiples of 100', () => {
+      // PG encodes scale = -2 in signed 16-bit as 0xFFFE
+      const negScaleTypmod = ((5 << 16) | ((-2) & 0xffff)) + 4;
+      const scrubbed = scrubAttribute(
+        makeRawRow({
+          attname: 'rounded_cents',
+          data_type: 'numeric(5,-2)',
+          udt_name: 'numeric',
+          atttypmod: negScaleTypmod,
+          most_common_vals: ['100', '500', '1200'],
+          most_common_freqs: [0.3, 0.2, 0.1],
+          histogram_bounds: ['200', '800', '1500'],
+        })
+      );
+
+      expect(scrubbed.scrub_tier).toBe('tier2_synthetic');
+      expect(scrubbed.most_common_vals).toEqual(['100', '200', '300']);
+      expect(scrubbed.histogram_bounds).toEqual(['400', '500', '600']);
+      expect(scrubbed.mcv_token_map_hint.cold_synthetic).toBe('9999900');
+      expect(validatePgShape(makeShape([scrubbed]))).toEqual([]);
+    });
+
+    it('emits strictly lowercase+digits (0-9a-z) ascending tokens for varchar(2) with 50 bounds (en_US.utf8/citext safe)', () => {
+      const mcvs = Array.from({ length: 40 }, (_, i) => `M${i}`);
+      const freqs = Array.from({ length: 40 }, () => 0.01);
+      const bounds = Array.from({ length: 50 }, (_, i) => `B${i}`);
+      const scrubbed = scrubAttribute(
+        makeRawRow({
+          attname: 'state_code',
+          data_type: 'character varying(2)',
+          udt_name: 'varchar',
+          atttypmod: 6, // 2 + 4
+          most_common_vals: mcvs,
+          most_common_freqs: freqs,
+          histogram_bounds: bounds,
+        })
+      );
+
+      expect(scrubbed.scrub_tier).toBe('tier2_synthetic');
+      expect(scrubbed.most_common_vals).toHaveLength(40);
+      expect(scrubbed.histogram_bounds).toHaveLength(50);
+      expect(scrubbed.mcv_token_map_hint.cold_synthetic).toBe('00');
+
+      const allTokens = [
+        ...scrubbed.most_common_vals!,
+        ...scrubbed.histogram_bounds!,
+        scrubbed.mcv_token_map_hint.cold_synthetic!,
+      ];
+      for (const tok of allTokens) {
+        expect(tok).toMatch(/^[0-9a-z]{2}$/);
+      }
+      expect(scrubbed.most_common_vals![0]).toBe('01');
+      expect(scrubbed.histogram_bounds![0]).toBe('a0');
+      for (let i = 1; i < scrubbed.histogram_bounds!.length; i++) {
+        expect(scrubbed.histogram_bounds![i - 1] < scrubbed.histogram_bounds![i]).toBe(true);
+      }
+      expect(new Set(allTokens).size).toBe(allTokens.length);
+      expect(validatePgShape(makeShape([scrubbed]))).toEqual([]);
+
+      // Also check single-char varchar(1): digits only for MCVs (max 9), lowercase for HBs, '0' cold
+      const singleChar = scrubAttribute(
+        makeRawRow({
+          attname: 'flag_char',
+          data_type: 'character varying(1)',
+          udt_name: 'varchar',
+          atttypmod: 5, // 1 + 4
+          most_common_vals: Array.from({ length: 12 }, (_, i) => String.fromCharCode(65 + i)),
+          most_common_freqs: Array.from({ length: 12 }, () => 0.05),
+          histogram_bounds: ['A', 'B', 'C', 'D'],
+        })
+      );
+      expect(singleChar.most_common_vals).toHaveLength(9);
+      expect(singleChar.most_common_vals!.every((v) => /^[1-9]$/.test(v))).toBe(true);
+      expect(singleChar.histogram_bounds!.every((v) => /^[a-z]$/.test(v))).toBe(true);
+      expect(singleChar.mcv_token_map_hint.cold_synthetic).toBe('0');
+      expect(validatePgShape(makeShape([singleChar]))).toEqual([]);
+    });
+
+    it('routes checked domains, composites, ranges, multiranges, and unknown UDTs to tier3_dropped, while scrubbing unchecked domains via base type', () => {
+      const checkedDomain = scrubAttribute(
+        makeRawRow({
+          attname: 'email_dom',
+          data_type: 'email_address',
+          udt_name: 'email_address',
+          typtype: 'd',
+          base_udt_name: 'text',
+          base_typtype: 'b',
+          domain_has_check: true,
+          most_common_vals: ['alice@example.com'],
+          most_common_freqs: [0.2],
+          histogram_bounds: ['a@b.com', 'z@b.com'],
+        })
+      );
+      expect(checkedDomain.scrub_tier).toBe('tier3_dropped');
+      expect(checkedDomain.most_common_vals).toBeNull();
+      expect(checkedDomain.histogram_bounds).toBeNull();
+
+      const uncheckedIntDomain = scrubAttribute(
+        makeRawRow({
+          attname: 'account_ref',
+          data_type: 'ref_id',
+          udt_name: 'ref_id',
+          typtype: 'd',
+          base_udt_name: 'int4',
+          base_typtype: 'b',
+          domain_has_check: false,
+          most_common_vals: ['42', '99'],
+          most_common_freqs: [0.3, 0.2],
+          histogram_bounds: ['1', '50', '100'],
+        })
+      );
+      expect(uncheckedIntDomain.scrub_tier).toBe('tier2_synthetic');
+      expect(uncheckedIntDomain.typtype).toBe('d');
+      expect(uncheckedIntDomain.udt_name).toBe('ref_id');
+      expect(uncheckedIntDomain.base_udt_name).toBe('int4');
+      expect(uncheckedIntDomain.base_typtype).toBe('b');
+      expect(uncheckedIntDomain.most_common_vals).toEqual(['100001', '100002']);
+      expect(uncheckedIntDomain.histogram_bounds).toEqual(['200001', '200002', '200003']);
+      expect(validatePgShape(makeShape([uncheckedIntDomain]))).toEqual([]);
+
+      const compositeCol = scrubAttribute(
+        makeRawRow({
+          attname: 'addr',
+          data_type: 'address_t',
+          udt_name: 'address_t',
+          typtype: 'c',
+          most_common_vals: ['(123 Main,NYC)'],
+          most_common_freqs: [0.1],
+        })
+      );
+      expect(compositeCol.scrub_tier).toBe('tier3_dropped');
+      expect(compositeCol.most_common_vals).toBeNull();
+
+      const rangeCol = scrubAttribute(
+        makeRawRow({
+          attname: 'active_period',
+          data_type: 'tstzrange',
+          udt_name: 'tstzrange',
+          typtype: 'r',
+          most_common_vals: ['[2026-01-01,2026-02-01)'],
+          most_common_freqs: [0.1],
+        })
+      );
+      expect(rangeCol.scrub_tier).toBe('tier3_dropped');
+      expect(rangeCol.most_common_vals).toBeNull();
+
+      const unknownUdt = scrubAttribute(
+        makeRawRow({
+          attname: 'location',
+          data_type: 'geometry',
+          udt_name: 'geometry',
+          typtype: 'b',
+          most_common_vals: ['010100000000000000000000000000000000000000'],
+          most_common_freqs: [0.1],
+          histogram_bounds: ['0101', '0102'],
+        })
+      );
+      expect(unknownUdt.scrub_tier).toBe('tier3_dropped');
+      expect(unknownUdt.most_common_vals).toBeNull();
+      expect(JSON.stringify(unknownUdt)).not.toContain('__pgshape_mcv_');
+      expect(validatePgShape(makeShape([checkedDomain, uncheckedIntDomain, compositeCol, rangeCol, unknownUdt]))).toEqual([]);
+    });
+
+    it('scrubs bit(4), interval, oid, money, macaddr, time, timetz into PG-valid ascending disjoint tokens', () => {
+      const bit4 = scrubAttribute(
+        makeRawRow({
+          attname: 'flags',
+          data_type: 'bit(4)',
+          udt_name: 'bit',
+          atttypmod: 4, // PG stores N directly for bit(N), NOT N + 4!
+          most_common_vals: ['1010', '1100'],
+          most_common_freqs: [0.4, 0.2],
+          histogram_bounds: ['0001', '0110', '1111'],
+        })
+      );
+      expect(bit4.scrub_tier).toBe('tier2_synthetic');
+      expect(bit4.most_common_vals).toHaveLength(2);
+      expect(bit4.histogram_bounds).toHaveLength(3);
+      for (const v of [...bit4.most_common_vals!, ...bit4.histogram_bounds!, bit4.mcv_token_map_hint.cold_synthetic!]) {
+        expect(v).toMatch(/^[01]{4}$/);
+      }
+
+      const intervalCol = scrubAttribute(
+        makeRawRow({
+          attname: 'duration',
+          data_type: 'interval',
+          udt_name: 'interval',
+          most_common_vals: ['00:05:00', '01:00:00'],
+          most_common_freqs: [0.3, 0.2],
+          histogram_bounds: ['00:01:00', '00:30:00', '02:00:00'],
+        })
+      );
+      expect(intervalCol.scrub_tier).toBe('tier2_synthetic');
+      expect(intervalCol.most_common_vals).toEqual(['000001 seconds', '000002 seconds']);
+      expect(intervalCol.histogram_bounds).toEqual(['100001 seconds', '100002 seconds', '100003 seconds']);
+      expect(intervalCol.mcv_token_map_hint.cold_synthetic).toBe('900001 seconds');
+      expect(comparePgValues('interval', '2 seconds', '10 seconds')).toBe(-1);
+
+      const oidCol = scrubAttribute(
+        makeRawRow({
+          attname: 'blob_oid',
+          data_type: 'oid',
+          udt_name: 'oid',
+          most_common_vals: ['16384', '16385'],
+          most_common_freqs: [0.25, 0.15],
+          histogram_bounds: ['16400', '16500', '16600'],
+        })
+      );
+      expect(oidCol.most_common_vals).toEqual(['100001', '100002']);
+      expect(oidCol.histogram_bounds).toEqual(['200001', '200002', '200003']);
+      expect(oidCol.mcv_token_map_hint.cold_synthetic).toBe('900001');
+
+      const moneyCol = scrubAttribute(
+        makeRawRow({
+          attname: 'balance',
+          data_type: 'money',
+          udt_name: 'money',
+          most_common_vals: ['$19.99', '$49.99'],
+          most_common_freqs: [0.2, 0.1],
+          histogram_bounds: ['$1.00', '$50.00', '$99.00'],
+        })
+      );
+      expect(moneyCol.most_common_vals).toEqual(['1000.01', '1000.02']);
+      expect(moneyCol.histogram_bounds).toEqual(['2000.01', '2000.02', '2000.03']);
+      expect(moneyCol.mcv_token_map_hint.cold_synthetic).toBe('9000.01');
+      expect(JSON.stringify(moneyCol)).not.toContain('$');
+
+      const macCol = scrubAttribute(
+        makeRawRow({
+          attname: 'device_mac',
+          data_type: 'macaddr',
+          udt_name: 'macaddr',
+          most_common_vals: ['aa:bb:cc:dd:ee:ff'],
+          most_common_freqs: [0.1],
+          histogram_bounds: ['00:11:22:33:44:55', 'ff:ee:dd:cc:bb:aa'],
+        })
+      );
+      expect(macCol.most_common_vals).toEqual(['02:00:00:00:00:01']);
+      expect(macCol.histogram_bounds).toEqual(['02:00:00:01:00:01', '02:00:00:01:00:02']);
+      expect(macCol.mcv_token_map_hint.cold_synthetic).toBe('02:00:00:ff:00:01');
+
+      const timeCol = scrubAttribute(
+        makeRawRow({
+          attname: 'open_time',
+          data_type: 'time without time zone',
+          udt_name: 'time',
+          most_common_vals: ['09:00:00'],
+          most_common_freqs: [0.3],
+          histogram_bounds: ['08:00:00', '17:00:00'],
+        })
+      );
+      expect(timeCol.most_common_vals).toEqual(['00:00:01']);
+      expect(timeCol.histogram_bounds).toEqual(['12:00:01', '12:00:02']);
+      expect(timeCol.mcv_token_map_hint.cold_synthetic).toBe('23:59:59');
+
+      const timetzCol = scrubAttribute(
+        makeRawRow({
+          attname: 'cutoff_time',
+          data_type: 'time with time zone',
+          udt_name: 'timetz',
+          most_common_vals: ['09:00:00+06'],
+          most_common_freqs: [0.3],
+          histogram_bounds: ['08:00:00+00', '17:00:00+00'],
+        })
+      );
+      expect(timetzCol.most_common_vals).toEqual(['00:00:01+00']);
+      expect(timetzCol.histogram_bounds).toEqual(['12:00:01+00', '12:00:02+00']);
+      expect(timetzCol.mcv_token_map_hint.cold_synthetic).toBe('23:59:59+00');
+
+      expect(
+        validatePgShape(
+          makeShape([bit4, intervalCol, oidCol, moneyCol, macCol, timeCol, timetzCol])
+        )
+      ).toEqual([]);
+    });
+
+    it('normalizes float4 MCV freq sums exceeding 1.0 across all 3 tiers before computing top1_freq', () => {
+      const scaled = normalizeMcvFreqs([0.6, 0.45], 0.05);
+      expect(scaled).not.toBeNull();
+      const sumScaled = scaled!.reduce((a, b) => a + b, 0);
+      expect(sumScaled + 0.05).toBeLessThanOrEqual(1.0);
+
+      // Tier-1 exact
+      const tier1Exact = scrubAttribute(
+        makeRawRow({
+          attname: 'is_active',
+          data_type: 'boolean',
+          udt_name: 'bool',
+          null_frac: 0.05,
+          most_common_vals: ['t', 'f'],
+          most_common_freqs: [0.6005, 0.4005],
+        })
+      );
+      const t1Sum = tier1Exact.most_common_freqs!.reduce((a, b) => a + b, 0);
+      expect(t1Sum + tier1Exact.null_frac).toBeLessThanOrEqual(1.0);
+      expect(tier1Exact.mcv_token_map_hint.top1_freq).toBeCloseTo(tier1Exact.most_common_freqs![0], 10);
+
+      // Tier-1 coarsened
+      const tier1Coarsened = scrubAttribute(
+        makeRawRow({
+          attname: 'created_at',
+          data_type: 'timestamp with time zone',
+          udt_name: 'timestamptz',
+          null_frac: 0.02,
+          most_common_vals: ['2026-01-10 08:05:00+00', '2026-01-10 08:15:00+00'],
+          most_common_freqs: [0.55, 0.45],
+        })
+      );
+      expect(tier1Coarsened.most_common_freqs).not.toBeNull();
+      const t1cSum = tier1Coarsened.most_common_freqs!.reduce((a, b) => a + b, 0);
+      expect(t1cSum + tier1Coarsened.null_frac).toBeLessThanOrEqual(1.0);
+      expect(tier1Coarsened.mcv_token_map_hint.top1_freq).toBeCloseTo(
+        tier1Coarsened.most_common_freqs![0],
+        10
+      );
+
+      // Tier-2 synthetic
+      const tier2 = scrubAttribute(
+        makeRawRow({
+          attname: 'email',
+          data_type: 'text',
+          udt_name: 'text',
+          null_frac: 0.01,
+          most_common_vals: ['a@x.com', 'b@x.com'],
+          most_common_freqs: [0.6, 0.41],
+        })
+      );
+      const t2Sum = tier2.most_common_freqs!.reduce((a, b) => a + b, 0);
+      expect(t2Sum + tier2.null_frac).toBeLessThanOrEqual(1.0);
+      expect(tier2.mcv_token_map_hint.top1_freq).toBeCloseTo(tier2.most_common_freqs![0], 10);
+
+      expect(validatePgShape(makeShape([tier1Exact, tier1Coarsened, tier2]))).toEqual([]);
+    });
+
+    it('validates and PII-audits expression_attributes on indexes', () => {
+      const shape = makeShape([]);
+      shape.relations[0].indexes.push({
+        indexname: 'idx_users_lower_email',
+        relpages: 100,
+        reltuples: 50000,
+        relallvisible: 0,
+        indisunique: false,
+        indisprimary: false,
+        expression_attributes: [
+          {
+            attname: 'lower',
+            attnum: 1,
+            data_type: 'text',
+            udt_name: 'text',
+            typtype: 'b',
+            atttypmod: -1,
+            scrub_tier: 'tier2_synthetic',
+            null_frac: 0,
+            avg_width: 20,
+            n_distinct: -1,
+            most_common_vals: ['alice@acme.com'],
+            most_common_freqs: [0.5],
+            histogram_bounds: ['z_val', 'a_val'], // intentionally non-ascending!
+            correlation: 0,
+            mcv_token_map_hint: { hot_top1: 'alice@acme.com', cold_synthetic: '__pgshape_cold_0001', top1_freq: 0.5 },
+          },
+        ],
+      });
+
+      const validationErrors = validatePgShape(shape);
+      expect(validationErrors.some((e) => e.includes('idx_users_lower_email') && /ascending/i.test(e))).toBe(true);
+
+      const leaks = auditZeroPiiLeaks(shape, []);
+      expect(leaks.some((l) => l.includes('idx_users_lower_email') && l.includes('raw email'))).toBe(true);
     });
   });
 });

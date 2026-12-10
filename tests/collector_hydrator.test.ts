@@ -50,6 +50,7 @@ describe('Task 3: Catalog Collector (collector.ts)', () => {
       'pg_settings',
       'pg_statistic_ext',
       'pg_namespace',
+      'pg_constraint',
     ]);
     const forbiddenTables = [
       'organizations',
@@ -92,6 +93,14 @@ describe('Task 3: Catalog Collector (collector.ts)', () => {
     const mockClient: PgQueryClient = {
       async query<T = Record<string, unknown>>(text: string, values?: unknown[]): Promise<{ rows: T[] }> {
         executedQueries.push(text);
+
+        if (
+          text === 'BEGIN TRANSACTION READ ONLY' ||
+          text.startsWith('SET LOCAL ') ||
+          text === 'ROLLBACK'
+        ) {
+          return { rows: [] as unknown as T[] };
+        }
 
         if (text.includes('server_version_num')) {
           return {
@@ -222,7 +231,216 @@ describe('Task 3: Catalog Collector (collector.ts)', () => {
     expect(
       shape.warnings.some((w) => w.code === 'EXTENDED_STATS_UNSUPPORTED_IN_PG18' && w.table === 'users')
     ).toBe(true);
-    expect(executedQueries.length).toBeGreaterThanOrEqual(5);
+    expect(executedQueries[0]).toBe('BEGIN TRANSACTION READ ONLY');
+    expect(executedQueries.some((q) => q.includes("SET LOCAL statement_timeout = '30s'"))).toBe(true);
+    expect(executedQueries.some((q) => q.includes("SET LOCAL lock_timeout = '2s'"))).toBe(true);
+    expect(executedQueries.some((q) => q.includes("SET LOCAL DateStyle = 'ISO, MDY'"))).toBe(true);
+    expect(executedQueries.some((q) => q.includes("SET LOCAL TimeZone = 'UTC'"))).toBe(true);
+    expect(executedQueries[executedQueries.length - 1]).toBe('ROLLBACK');
+    expect(executedQueries.length).toBeGreaterThanOrEqual(10);
+  });
+
+  it('2b. collectPgShape supports schemas=["auto"], partitioned parent stats (relkind="p", inherited=true), expression index stats, and UNSUPPORTED_TYPE_DROPPED warnings', async () => {
+    const executedQueries: Array<{ text: string; values?: unknown[] }> = [];
+
+    const mockClient: PgQueryClient = {
+      async query<T = Record<string, unknown>>(text: string, values?: unknown[]): Promise<{ rows: T[] }> {
+        executedQueries.push({ text, values });
+
+        if (
+          text === 'BEGIN TRANSACTION READ ONLY' ||
+          text.startsWith('SET LOCAL ') ||
+          text === 'ROLLBACK'
+        ) {
+          return { rows: [] as unknown as T[] };
+        }
+
+        if (text.includes("nspname NOT LIKE 'pg_%'")) {
+          return {
+            rows: [{ nspname: 'app' }, { nspname: 'public' }] as unknown as T[],
+          };
+        }
+
+        if (text.includes('server_version_num')) {
+          return {
+            rows: [
+              {
+                server_version: '18.1',
+                server_version_num: 180001,
+              },
+            ] as unknown as T[],
+          };
+        }
+
+        if (text.includes('pg_catalog.pg_settings')) {
+          return {
+            rows: PLANNER_GUC_KEYS.map((name) => ({
+              name,
+              setting: SAMPLE_GUCS[name],
+            })) as unknown as T[],
+          };
+        }
+
+        if (text.includes('row_security_active')) {
+          expect(values?.[0]).toEqual(['app', 'public']);
+          return {
+            rows: [
+              {
+                schemaname: 'app',
+                relname: 'events',
+                relkind: 'p',
+                relpages: 0,
+                reltuples: 1000000,
+                relallvisible: 0,
+                rls_enabled: false,
+                rls_active: false,
+              },
+              {
+                schemaname: 'public',
+                relname: 'users',
+                relkind: 'r',
+                relpages: 500,
+                reltuples: 50000,
+                relallvisible: 450,
+                rls_enabled: false,
+                rls_active: false,
+              },
+            ] as unknown as T[],
+          };
+        }
+
+        if (text.includes('pg_catalog.pg_index')) {
+          return {
+            rows: [
+              {
+                schemaname: 'public',
+                tablename: 'users',
+                indexname: 'idx_users_lower_email',
+                relpages: 120,
+                reltuples: 50000,
+                relallvisible: 0,
+                indisunique: false,
+                indisprimary: false,
+                indexdef: 'CREATE INDEX idx_users_lower_email ON public.users USING btree (lower(email))',
+              },
+            ] as unknown as T[],
+          };
+        }
+
+        if (text.includes('pg_catalog.pg_statistic_ext')) {
+          return { rows: [] as unknown as T[] };
+        }
+
+        if (text.includes('pg_catalog.pg_stats')) {
+          return {
+            rows: [
+              {
+                schemaname: 'app',
+                tablename: 'events',
+                relkind: 'p',
+                inherited: true,
+                attnum: 1,
+                attgenerated: '',
+                attname: 'event_type',
+                data_type: 'text',
+                udt_name: 'text',
+                typtype: 'b',
+                type_schema: 'pg_catalog',
+                base_udt_name: null,
+                base_typtype: null,
+                domain_typmod: -1,
+                domain_has_check: false,
+                atttypmod: -1,
+                enum_labels: null,
+                null_frac: 0,
+                avg_width: 12,
+                n_distinct: 15,
+                most_common_vals: '{"click","view"}',
+                most_common_freqs: [0.6, 0.3],
+                histogram_bounds: '{"a","z"}',
+                correlation: 0.1,
+              },
+              {
+                schemaname: 'public',
+                tablename: 'users',
+                relkind: 'r',
+                inherited: false,
+                attnum: 2,
+                attgenerated: '',
+                attname: 'geo_point',
+                data_type: 'geometry',
+                udt_name: 'geometry',
+                typtype: 'b',
+                type_schema: 'public',
+                base_udt_name: null,
+                base_typtype: null,
+                domain_typmod: -1,
+                domain_has_check: false,
+                atttypmod: -1,
+                enum_labels: null,
+                null_frac: 0.05,
+                avg_width: 32,
+                n_distinct: 1000,
+                most_common_vals: '{"0101000000"}',
+                most_common_freqs: [0.01],
+                histogram_bounds: null,
+                correlation: 0,
+              },
+              {
+                schemaname: 'public',
+                tablename: 'idx_users_lower_email',
+                relkind: 'i',
+                inherited: false,
+                attnum: 1,
+                attgenerated: '',
+                attname: 'lower',
+                data_type: 'text',
+                udt_name: 'text',
+                typtype: 'b',
+                type_schema: 'pg_catalog',
+                base_udt_name: null,
+                base_typtype: null,
+                domain_typmod: -1,
+                domain_has_check: false,
+                atttypmod: -1,
+                enum_labels: null,
+                null_frac: 0,
+                avg_width: 24,
+                n_distinct: -1,
+                most_common_vals: '{"alice@secret.com"}',
+                most_common_freqs: [0.02],
+                histogram_bounds: '{"a@secret.com","z@secret.com"}',
+                correlation: 0.05,
+              },
+            ] as unknown as T[],
+          };
+        }
+
+        throw new Error(`Unexpected query: ${text}`);
+      },
+    };
+
+    const shape = await collectPgShape(mockClient, ['auto']);
+    expect(validatePgShape(shape)).toEqual([]);
+
+    const eventsRel = shape.relations.find((r) => r.schemaname === 'app' && r.relname === 'events')!;
+    expect(eventsRel.relkind).toBe('p');
+    expect(eventsRel.attributes).toHaveLength(1);
+    expect(eventsRel.attributes[0].inherited).toBe(true);
+
+    const usersRel = shape.relations.find((r) => r.schemaname === 'public' && r.relname === 'users')!;
+    expect(usersRel.relkind).toBe('r');
+    expect(usersRel.attributes[0].scrub_tier).toBe('tier3_dropped');
+    expect(
+      shape.warnings.some((w) => w.code === 'UNSUPPORTED_TYPE_DROPPED' && w.table === 'users')
+    ).toBe(true);
+
+    const exprIdx = usersRel.indexes.find((i) => i.indexname === 'idx_users_lower_email')!;
+    expect(exprIdx.expression_attributes).toHaveLength(1);
+    expect(exprIdx.expression_attributes![0].attname).toBe('lower');
+    expect(exprIdx.expression_attributes![0].attnum).toBe(1);
+    expect(exprIdx.expression_attributes![0].scrub_tier).toBe('tier2_synthetic');
+    expect(JSON.stringify(shape)).not.toContain('secret.com');
   });
 
   it('parses PostgreSQL array literal strings with quotes, escapes, and commas accurately', () => {
