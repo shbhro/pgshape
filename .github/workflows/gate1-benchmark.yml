@@ -1,0 +1,100 @@
+name: Gate 1 Accuracy Benchmark
+
+on:
+  push:
+    branches: [main, feat/week1-gate1-benchmark]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      pg_major:
+        description: PostgreSQL major version (16, 17, or 18)
+        required: false
+        default: '18'
+        type: choice
+        options:
+          - '18'
+          - '17'
+          - '16'
+      seed_scale:
+        description: Benchmark row scale factor (1.0 = 5.5M rows)
+        required: false
+        default: '1.0'
+        type: string
+
+jobs:
+  gate1-benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PG_MAJOR: ${{ inputs.pg_major || '18' }}
+      SEED_SCALE: ${{ inputs.seed_scale || '1.0' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests and TypeScript typecheck
+        run: |
+          npm test
+          npm run typecheck
+
+      - name: Build and start Truth + Shadow PostgreSQL containers
+        run: |
+          docker compose -f docker/docker-compose.yml up -d --build --wait
+          docker compose -f docker/docker-compose.yml ps
+
+      - name: Verify Shadow preload order (pg_regresql before hypopg)
+        run: |
+          PRELOAD="$(docker compose -f docker/docker-compose.yml exec -T shadow psql -U postgres -d pgshape_bench -tAc 'SHOW session_preload_libraries;')"
+          echo "session_preload_libraries=$PRELOAD"
+          echo "$PRELOAD" | grep -qE '^pg_regresql,\s*hypopg$'
+
+      - name: Load benchmark schema and deterministic 5.5M-row seed into Truth
+        run: |
+          docker compose -f docker/docker-compose.yml exec -T truth \
+            psql -U postgres -d pgshape_bench -v ON_ERROR_STOP=1 < bench/schema.sql
+          docker compose -f docker/docker-compose.yml exec -T truth \
+            psql -U postgres -d pgshape_bench -v ON_ERROR_STOP=1 -v scale="${SEED_SCALE}" < bench/seed.sql
+
+      - name: Run Gate 1 50-query + HypoPG + Zero-PII benchmark
+        run: |
+          npx tsx src/cli.ts bench \
+            --truth "postgresql://postgres:postgres@127.0.0.1:54321/pgshape_bench" \
+            --shadow "postgresql://postgres:postgres@127.0.0.1:54322/pgshape_bench" \
+            --reader "postgresql://pgshape_reader:pgshape_reader@127.0.0.1:54321/pgshape_bench" \
+            --schema bench/schema.sql \
+            --queries bench/queries.json \
+            --out bench_report.json \
+            --shape-out out.pgshape \
+            --summary-out summary.md
+
+      - name: Publish Gate 1 scorecard to workflow summary
+        if: always()
+        run: |
+          if [ -f summary.md ]; then
+            cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload benchmark report and scrubbed .pgshape artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate1-pg${{ env.PG_MAJOR }}-benchmark-report
+          path: |
+            bench_report.json
+            out.pgshape
+            summary.md
+          if-no-files-found: warn
+
+      - name: Tear down Docker containers
+        if: always()
+        run: docker compose -f docker/docker-compose.yml down -v

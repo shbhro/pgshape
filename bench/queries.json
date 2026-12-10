@@ -1,0 +1,313 @@
+[
+  {
+    "id": "A01",
+    "category": "A",
+    "description": "Primary key lookup on organizations",
+    "sql": "SELECT id, slug, plan FROM organizations WHERE id = 42"
+  },
+  {
+    "id": "A02",
+    "category": "A",
+    "description": "Unique slug lookup on organizations",
+    "sql": "SELECT id, name, plan FROM organizations WHERE slug = 'org-42'"
+  },
+  {
+    "id": "A03",
+    "category": "A",
+    "description": "Cold tenant users lookup via idx_users_org_id",
+    "sql": "SELECT id, email, role FROM users WHERE org_id = 42"
+  },
+  {
+    "id": "A04",
+    "category": "A",
+    "description": "UUID point lookup on users.external_id",
+    "sql": "SELECT id, org_id, email FROM users WHERE external_id = '550e8400-e29b-41d4-a716-446655440000'::uuid"
+  },
+  {
+    "id": "A05",
+    "category": "A",
+    "description": "Functional index lookup on lower(users.email)",
+    "sql": "SELECT id, org_id, role FROM users WHERE lower(email) = 'alice.secret@acmecorp.invalid'"
+  },
+  {
+    "id": "A06",
+    "category": "A",
+    "description": "Primary key lookup on orders",
+    "sql": "SELECT id, org_id, status, total_cents FROM orders WHERE id = 125000"
+  },
+  {
+    "id": "A07",
+    "category": "A",
+    "description": "FK lookup on orders.user_id via idx_orders_user_id",
+    "sql": "SELECT id, status, total_cents FROM orders WHERE user_id = 5500"
+  },
+  {
+    "id": "A08",
+    "category": "A",
+    "description": "Covering Index Only Scan on orders (org_id, status) INCLUDE (total_cents, created_at)",
+    "sql": "SELECT total_cents, created_at FROM orders WHERE org_id = 42 AND status = 'pending'"
+  },
+  {
+    "id": "A09",
+    "category": "A",
+    "description": "Composite lookup on order_items (org_id, sku)",
+    "sql": "SELECT id, order_id, quantity FROM order_items WHERE org_id = 42 AND sku = 'SKU-000100'"
+  },
+  {
+    "id": "A10",
+    "category": "A",
+    "description": "Session UUID lookup on events via idx_events_session_id",
+    "sql": "SELECT id, org_id, event_type, occurred_at FROM events WHERE session_id = '660e8400-e29b-41d4-a716-446655440000'::uuid"
+  },
+  {
+    "id": "B01",
+    "category": "B",
+    "description": "Recent orders pagination for cold tenant using idx_orders_org_created",
+    "sql": "SELECT id, order_number, status, total_cents FROM orders WHERE org_id = 42 ORDER BY created_at DESC LIMIT 25 OFFSET 0"
+  },
+  {
+    "id": "B02",
+    "category": "B",
+    "description": "Deep pagination on cold tenant orders with LIMIT and OFFSET",
+    "sql": "SELECT id, order_number, total_cents FROM orders WHERE org_id = 42 ORDER BY created_at DESC LIMIT 25 OFFSET 100"
+  },
+  {
+    "id": "B03",
+    "category": "B",
+    "description": "Orders in 7-day time window for cold tenant",
+    "sql": "SELECT id, status, total_cents FROM orders WHERE org_id = 42 AND created_at >= TIMESTAMPTZ '2026-11-20 00:00:00Z' AND created_at < TIMESTAMPTZ '2026-11-27 00:00:00Z'"
+  },
+  {
+    "id": "B04",
+    "category": "B",
+    "description": "Partial index scan on pending orders for cold tenant",
+    "sql": "SELECT id, user_id, total_cents, created_at FROM orders WHERE org_id = 42 AND status = 'pending' ORDER BY created_at DESC LIMIT 20"
+  },
+  {
+    "id": "B05",
+    "category": "B",
+    "description": "Partial index scan on pending orders in date range",
+    "sql": "SELECT id, total_cents FROM orders WHERE org_id = 42 AND status = 'pending' AND created_at >= TIMESTAMPTZ '2026-10-01 00:00:00Z' ORDER BY created_at DESC LIMIT 50"
+  },
+  {
+    "id": "B06",
+    "category": "B",
+    "description": "Events time-window query for cold tenant using idx_events_org_occurred",
+    "sql": "SELECT id, event_type, session_id FROM events WHERE org_id = 42 AND occurred_at >= TIMESTAMPTZ '2026-11-15 00:00:00Z' ORDER BY occurred_at DESC LIMIT 50"
+  },
+  {
+    "id": "B07",
+    "category": "B",
+    "description": "Events BETWEEN date range for cold tenant",
+    "sql": "SELECT id, event_type FROM events WHERE org_id = 42 AND occurred_at BETWEEN TIMESTAMPTZ '2026-09-01 00:00:00Z' AND TIMESTAMPTZ '2026-09-15 00:00:00Z'"
+  },
+  {
+    "id": "B08",
+    "category": "B",
+    "description": "Audit logs recent activity feed for cold tenant",
+    "sql": "SELECT id, actor_id, action, created_at FROM audit_logs WHERE org_id = 42 ORDER BY created_at DESC LIMIT 30"
+  },
+  {
+    "id": "B09",
+    "category": "B",
+    "description": "Audit logs time-bounded feed for cold tenant",
+    "sql": "SELECT id, action, target_type FROM audit_logs WHERE org_id = 42 AND created_at >= TIMESTAMPTZ '2026-11-01 00:00:00Z' ORDER BY created_at DESC LIMIT 100"
+  },
+  {
+    "id": "B10",
+    "category": "B",
+    "description": "Covering aggregate sum over cold tenant delivered orders",
+    "sql": "SELECT count(*), sum(total_cents) FROM orders WHERE org_id = 42 AND status = 'delivered'"
+  },
+  {
+    "id": "C01",
+    "category": "C",
+    "description": "Join orders with users for cold tenant recent orders",
+    "sql": "SELECT o.id, o.total_cents, u.email FROM orders o JOIN users u ON u.id = o.user_id WHERE o.org_id = 42 ORDER BY o.created_at DESC LIMIT 20"
+  },
+  {
+    "id": "C02",
+    "category": "C",
+    "description": "Join orders with order_items for single order",
+    "sql": "SELECT o.id, o.status, oi.sku, oi.quantity FROM orders o JOIN order_items oi ON oi.order_id = o.id WHERE o.id = 125000"
+  },
+  {
+    "id": "C03",
+    "category": "C",
+    "description": "Join users with organizations for cold tenant",
+    "sql": "SELECT u.id, u.email, org.slug, org.plan FROM users u JOIN organizations org ON org.id = u.org_id WHERE u.org_id = 42 LIMIT 50"
+  },
+  {
+    "id": "C04",
+    "category": "C",
+    "description": "Join orders with organizations on enterprise tier filter",
+    "sql": "SELECT o.id, o.total_cents, org.slug FROM orders o JOIN organizations org ON org.id = o.org_id WHERE o.org_id = 42 AND org.is_active = true ORDER BY o.created_at DESC LIMIT 25"
+  },
+  {
+    "id": "C05",
+    "category": "C",
+    "description": "Three-way join orders -> order_items -> users for single user",
+    "sql": "SELECT o.id, oi.sku, oi.quantity, u.email FROM orders o JOIN order_items oi ON oi.order_id = o.id JOIN users u ON u.id = o.user_id WHERE o.user_id = 5500 LIMIT 50"
+  },
+  {
+    "id": "C06",
+    "category": "C",
+    "description": "Left join events with users for cold tenant recent events",
+    "sql": "SELECT e.id, e.event_type, u.email FROM events e LEFT JOIN users u ON u.id = e.user_id WHERE e.org_id = 42 ORDER BY e.occurred_at DESC LIMIT 30"
+  },
+  {
+    "id": "C07",
+    "category": "C",
+    "description": "Join audit_logs with organizations for cold tenant",
+    "sql": "SELECT a.id, a.action, org.name FROM audit_logs a JOIN organizations org ON org.id = a.org_id WHERE a.org_id = 42 ORDER BY a.created_at DESC LIMIT 25"
+  },
+  {
+    "id": "C08",
+    "category": "C",
+    "description": "Group-by status aggregation on cold tenant orders joined with organizations",
+    "sql": "SELECT o.status, count(*) AS order_cnt, sum(o.total_cents) AS gross_cents FROM orders o JOIN organizations org ON org.id = o.org_id WHERE o.org_id = 42 GROUP BY o.status"
+  },
+  {
+    "id": "C09",
+    "category": "C",
+    "description": "CTE recent cold-tenant orders joined with order_items",
+    "sql": "WITH recent_orders AS (SELECT id, total_cents FROM orders WHERE org_id = 42 ORDER BY created_at DESC LIMIT 10) SELECT r.id, r.total_cents, oi.sku FROM recent_orders r JOIN order_items oi ON oi.order_id = r.id"
+  },
+  {
+    "id": "C10",
+    "category": "C",
+    "description": "Order items lookup by order_id joined to orders",
+    "sql": "SELECT oi.id, oi.sku, oi.unit_price_cents, o.currency FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE oi.order_id = 88000"
+  },
+  {
+    "id": "D01",
+    "category": "D",
+    "tenant_profile": "hot",
+    "description": "Whale tenant (35% skew) full orders filter triggering hot-tenant plan flip",
+    "sql": "SELECT id, user_id, total_cents FROM orders WHERE org_id = 1 AND status = 'delivered'"
+  },
+  {
+    "id": "D02",
+    "category": "D",
+    "tenant_profile": "hot",
+    "description": "Whale tenant (35% skew) pending orders using selective partial index",
+    "sql": "SELECT id, total_cents, created_at FROM orders WHERE org_id = 1 AND status = 'pending' ORDER BY created_at DESC LIMIT 20"
+  },
+  {
+    "id": "D03",
+    "category": "D",
+    "tenant_profile": "hot",
+    "description": "Whale tenant (35% skew) users role filter without (org_id, role) composite index",
+    "sql": "SELECT id, email FROM users WHERE org_id = 1 AND role = 'admin'"
+  },
+  {
+    "id": "D04",
+    "category": "D",
+    "tenant_profile": "hot",
+    "description": "Whale tenant (35% skew) events count across entire tenant",
+    "sql": "SELECT count(*) FROM events WHERE org_id = 1"
+  },
+  {
+    "id": "D05",
+    "category": "D",
+    "tenant_profile": "hot",
+    "description": "Whale tenant events filtered by event_type and occurred_at (composite index candidate)",
+    "sql": "SELECT id, session_id, occurred_at FROM events WHERE org_id = 1 AND event_type = 'error' AND occurred_at >= TIMESTAMPTZ '2026-10-01 00:00:00Z' ORDER BY occurred_at DESC LIMIT 50",
+    "hypopg_fix_ddl": "CREATE INDEX ON public.events (org_id, event_type, occurred_at DESC)"
+  },
+  {
+    "id": "D06",
+    "category": "D",
+    "description": "Cold tenant orders filtered by range on Tier-2 total_cents column",
+    "sql": "SELECT id, order_number, total_cents FROM orders WHERE org_id = 42 AND total_cents > 40000"
+  },
+  {
+    "id": "D07",
+    "category": "D",
+    "description": "Multi-tenant IN list on orders.org_id",
+    "sql": "SELECT id, org_id, total_cents FROM orders WHERE org_id IN (42, 43, 44) AND status = 'pending'"
+  },
+  {
+    "id": "D08",
+    "category": "D",
+    "description": "Cold tenant order_items filtered by smallint quantity",
+    "sql": "SELECT id, sku, quantity FROM order_items WHERE org_id = 42 AND sku = 'SKU-000100' AND quantity >= 5"
+  },
+  {
+    "id": "D09",
+    "category": "D",
+    "description": "Cold tenant orders with JSONB metadata containment filter (LOW confidence)",
+    "sql": "SELECT id, total_cents FROM orders WHERE org_id = 42 AND metadata @> '{\"vip\": true}'::jsonb"
+  },
+  {
+    "id": "D10",
+    "category": "D",
+    "description": "RLS-protected table lookup on rls_secrets",
+    "sql": "SELECT id, secret_name FROM rls_secrets WHERE org_id = 42"
+  },
+  {
+    "id": "E01",
+    "category": "E",
+    "description": "Regression trap: raw users.email equality misses functional idx_users_email_lower",
+    "sql": "SELECT id, org_id, role FROM users WHERE email = 'alice.secret@acmecorp.invalid'",
+    "hypopg_fix_ddl": "CREATE INDEX ON public.users (email)"
+  },
+  {
+    "id": "E02",
+    "category": "E",
+    "description": "Regression trap: unindexed orders.order_number lookup on 1.5M rows",
+    "sql": "SELECT id, org_id, status, total_cents FROM orders WHERE order_number = 'ORD-SECRET-0001'",
+    "hypopg_fix_ddl": "CREATE INDEX ON public.orders (order_number)"
+  },
+  {
+    "id": "E03",
+    "category": "E",
+    "description": "Regression trap: unindexed top-N orders.total_cents threshold scan",
+    "sql": "SELECT id, org_id, status, total_cents FROM orders WHERE total_cents > 99500 ORDER BY total_cents DESC LIMIT 20",
+    "hypopg_fix_ddl": "CREATE INDEX ON public.orders (total_cents)"
+  },
+  {
+    "id": "E04",
+    "category": "E",
+    "description": "Regression trap: unindexed order_items.unit_price_cents lookup on 1.8M rows",
+    "sql": "SELECT id, order_id, org_id, sku, unit_price_cents FROM order_items WHERE unit_price_cents = 14999"
+  },
+  {
+    "id": "E05",
+    "category": "E",
+    "description": "Regression trap: unindexed events.ip_address lookup on 1.5M rows",
+    "sql": "SELECT id, org_id, event_type, occurred_at FROM events WHERE ip_address = '10.77.88.99'::inet"
+  },
+  {
+    "id": "E06",
+    "category": "E",
+    "description": "Regression trap: unindexed audit_logs.actor_id lookup with ORDER BY created_at DESC",
+    "sql": "SELECT id, org_id, action, created_at FROM audit_logs WHERE actor_id = 12345 ORDER BY created_at DESC LIMIT 20"
+  },
+  {
+    "id": "E07",
+    "category": "E",
+    "description": "Regression trap: full-table JSONB containment on orders.metadata without GIN index",
+    "sql": "SELECT id, org_id, total_cents FROM orders WHERE metadata @> '{\"secret_key\": \"do_not_leak_999\"}'::jsonb"
+  },
+  {
+    "id": "E08",
+    "category": "E",
+    "description": "Regression trap: non-sargable date_trunc on orders.created_at (rewritable + indexable)",
+    "sql": "SELECT id, org_id, total_cents, created_at FROM orders WHERE date_trunc('hour', created_at) = TIMESTAMPTZ '2026-11-25 00:00:00Z' ORDER BY created_at DESC LIMIT 20",
+    "hypopg_rewritten_sql": "SELECT id, org_id, total_cents, created_at FROM orders WHERE created_at >= TIMESTAMPTZ '2026-11-25 00:00:00Z' AND created_at < TIMESTAMPTZ '2026-11-25 01:00:00Z' ORDER BY created_at DESC LIMIT 20",
+    "hypopg_fix_ddl": "CREATE INDEX ON public.orders (created_at)"
+  },
+  {
+    "id": "E09",
+    "category": "E",
+    "description": "Regression trap: unindexed audit_logs.action lookup with sort and limit",
+    "sql": "SELECT id, org_id, target_id FROM audit_logs WHERE action = 'billing.card.update' ORDER BY created_at DESC LIMIT 50"
+  },
+  {
+    "id": "E10",
+    "category": "E",
+    "description": "Regression trap: unindexed users.last_login_at recent active users scan",
+    "sql": "SELECT id, org_id, email FROM users WHERE last_login_at >= TIMESTAMPTZ '2026-12-08 00:00:00Z' ORDER BY last_login_at DESC LIMIT 50"
+  }
+]
