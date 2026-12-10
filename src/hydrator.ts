@@ -945,8 +945,8 @@ export async function hydrateShadow(
   let hookOrderVerified = false;
 
   try {
-    // 1. Install extensions explicitly into public schema
-    await client.query('CREATE EXTENSION IF NOT EXISTS pg_regresql WITH SCHEMA public;');
+    // 1. Install extensions (pg_regresql pins schema=pg_catalog in its control file; hypopg goes in public)
+    await client.query('CREATE EXTENSION IF NOT EXISTS pg_regresql;');
     await client.query('CREATE EXTENSION IF NOT EXISTS hypopg WITH SCHEMA public;');
 
     // 2. Detect server version and available extensions

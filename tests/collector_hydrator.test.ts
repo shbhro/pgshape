@@ -1064,7 +1064,7 @@ DROP INDEX CONCURRENTLY IF EXISTS public.idx_old;
     const reportPg18 = await hydrateShadow(makeMockClient(180001), ddl, shape, { verifyHookOrder: true });
 
     expect(queries.some((q) => q.text === 'SET search_path TO public, "$user";')).toBe(true);
-    expect(queries.some((q) => q.text.includes('CREATE EXTENSION IF NOT EXISTS pg_regresql WITH SCHEMA public;'))).toBe(true);
+    expect(queries.some((q) => q.text === 'CREATE EXTENSION IF NOT EXISTS pg_regresql;')).toBe(true);
     expect(queries.some((q) => q.text.includes('CREATE EXTENSION IF NOT EXISTS hypopg WITH SCHEMA public;'))).toBe(true);
 
     // Non-structural trigger error caught into ddlWarnings without aborting hydration
