@@ -1,12 +1,47 @@
 # PGShape
 
-**Catch production-scale PostgreSQL query regressions in Pull Requests — using 0 bytes of customer PII.**
+**Catch production-scale PostgreSQL query regressions on every Pull Request — using 0 rows of data and 0 bytes of customer PII.**
 
-PGShape extracts read-only catalog statistics (`pg_class`, `pg_index`, `pg_stats`, and 12 core planner GUCs) from production PostgreSQL (RDS, Aurora, Supabase, Neon, Cloud SQL, or self-hosted), strips all PII into a human-auditable ~50 KB `.pgshape` v1 JSON snapshot, restores those statistics into an ephemeral **0-row** version-matched shadow PostgreSQL container (`PG 16 | 17 | 18` + `pg_regresql` + patched `HypoPG 1.4.6`), replays PR SQL migrations, and verifies PR queries (raw SQL, Prisma, Drizzle) before merge with mathematically verified `CREATE INDEX CONCURRENTLY` fixes.
+Your CI database has 50 seed rows, so a missing index passes every test — then triggers a full table scan on 1.5M production rows after deploy. PGShape hydrates a **0-row** version-matched PostgreSQL container (`PG 16 | 17 | 18`) with scrubbed production catalog statistics (`~50 KB` JSON you can audit in 60 seconds), replays your PR's SQL migrations, and verifies PR queries (raw SQL, Prisma, Drizzle) before merge with `HypoPG`-verified `CREATE INDEX CONCURRENTLY` fixes.
 
-- **[5-Minute Design-Partner Onboarding Kit](docs/DESIGN_PARTNER_KIT.md)** — Least-privilege `pgshape_ro` role, RDS/Supabase/Neon SSL & RLS matrix, and 60-second CTO Zero-PII audit commands.
-- **[10-Second Local Demo PR](examples/demo-pr/README.md)** — Reproduce a real 1.5M-row `Seq Scan` regression and HypoPG-verified fix with 0 rows of data.
-- **[Outreach & Technical Launch Playbook](docs/OUTREACH_AND_LAUNCH.md)** — Gate-2 tracker and the `HypoPG 1.4.6` + `pg_regresql` C-hook patch writeup.
+**[Overview Page](https://shbhro.github.io/pgshape/)** · **[5-Minute Setup Kit](docs/DESIGN_PARTNER_KIT.md)** · **[10-Second Local Demo PR](examples/demo-pr/README.md)** · **[Technical Launch Notes](docs/OUTREACH_AND_LAUNCH.md)**
+
+---
+
+## What PGShape Posts on Your Pull Request
+
+When a PR adds an unindexed query (or drops an index still used elsewhere in your codebase), PGShape posts one sticky comment with physical facts and a mathematically verified fix:
+
+> ### PGShape Query Plan Check — Production-Scale Regression Detected
+>
+> | Queries Checked | Plan Regressions | New Large Seq Scans | Hot-Tenant Skew Flips | Unresolvable Dynamic |
+> | :---: | :---: | :---: | :---: | :---: |
+> | 2 | 0 | 1 | 0 | 0 |
+>
+> #### 1. CRITICAL — `src/orders.repo.ts:13` (`prisma`) · Confidence: `HIGH`
+> - **Status:** `NEW_SEQ_SCAN`
+> - **Table Physical Stats:** `public.orders` — **1,500,000** rows, **31,889** pages (**249.13 MB** heap)
+> - **PR Plan:** `SEQ_SCAN` (planner cost **31,889.60**)
+>
+> **HypoPG-Verified Fix (Verified on 0-Row Shadow DB):**
+> ```sql
+> CREATE INDEX CONCURRENTLY idx_pgshape_orders_order_number ON public.orders (order_number);
+> ```
+> - **Plan Improvement:** `SEQ_SCAN` → `INDEX_SCAN` (**99.99%** cost reduction, `31,889.60 → 2.27`)
+> - **Estimated Virtual Index Size:** **56.06 MiB** (`58.78 MB` decimal)
+
+Commit that index in a PR migration (`prisma/migrations`, `drizzle/`, `supabase/migrations`, or `db/migrations`) and PGShape replays it automatically and flips the check to **GREEN**.
+
+---
+
+## Do You Actually Need PGShape?
+
+| You **DO** need PGShape if… | You **DON'T** need PGShape yet if… |
+| :--- | :--- |
+| You run **PostgreSQL 16, 17, or 18** in production (RDS, Aurora, Supabase, Neon, Cloud SQL, or self-hosted). | You use MySQL, MongoDB, or SQLite instead of PostgreSQL. |
+| Your production tables have **100K – 10M+ rows**, while CI tests run on tiny seed databases. | Your largest production tables are under **~10,000 rows** (a `Seq Scan` is already optimal). |
+| You cannot copy production customer data / PII into GitHub Actions for compliance or speed reasons. | You already spin up full production-sized anonymized database clones on every Pull Request. |
+| Your team ships queries via **raw SQL, Prisma, or Drizzle** (or AI coding agents) and wants index regressions caught before deploy. | You have a dedicated DBA manually running `EXPLAIN` on every PR against a production replica. |
 
 ---
 
@@ -32,9 +67,11 @@ Measured across a 50-query multi-tenant SaaS benchmark (35% whale-tenant skew, 9
 - **Tier 3 Dropped (`jsonb`, `json`, `vector`, `tsvector`, `xml`, arrays, ranges, composites, checked domains, unknown UDTs):** MCVs and histograms dropped completely; scalar column width/null fraction retained.
 - **RLS Self-Check:** Checks `row_security_active(c.oid)` and emits `MISSING_STATS_DUE_TO_RLS` + `LOW` confidence whenever a non-`BYPASSRLS` role cannot see `pg_stats`.
 
+See the [60-Second CTO Zero-PII Audit Protocol](docs/DESIGN_PARTNER_KIT.md#3-cto--security-team-60-second-zero-pii-audit-protocol) for copy-paste `jq` / `grep` checks.
+
 ---
 
-## Quickstart
+## Quickstart (5 Minutes)
 
 ### 1. Collect a Zero-PII `.pgshape` snapshot inside your VPC
 
@@ -46,7 +83,7 @@ node dist/cli.js collect \
   --url "$PROD_READONLY_DATABASE_URL" \
   --schemas auto \
   --ssl-ca /path/to/ca-bundle.pem \
-  --out prod.pgshape
+  --out db/prod.pgshape
 ```
 
 ### 2. Add the Drop-In GitHub Action to Your Repo
@@ -68,13 +105,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: shbhro/pgshape-spike@main
+      - uses: shbhro/pgshape@main
         with:
-          pgshape-file: prod.pgshape
+          pgshape-file: db/prod.pgshape
           schema-file: db/schema.sql
           pg-major: '18'
           base-ref: origin/${{ github.base_ref }}
-          fail-on-critical: 'true'
+          fail-on-critical: 'false'   # Start warn-only for Week 1; flip to 'true' once calibrated
           post-comment: 'true'
 ```
 
@@ -93,7 +130,7 @@ Hydrate a local shadow container (`docker compose -f docker/docker-compose.yml u
         "--url",
         "postgresql://postgres:postgres@127.0.0.1:54322/pgshape_bench",
         "--shape",
-        "prod.pgshape"
+        "db/prod.pgshape"
       ]
     }
   }

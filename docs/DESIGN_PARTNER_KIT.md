@@ -105,7 +105,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: shbhro/pgshape-spike@main
+      - uses: shbhro/pgshape@main
         with:
           pgshape-file: db/prod.pgshape
           schema-file: db/schema.sql
@@ -134,5 +134,5 @@ If a Pull Request introduces a SQL migration (`prisma/migrations/**/migration.sq
 
 ## Support & Feedback
 
-- Repository: `https://github.com/shbhro/pgshape-spike`
+- Repository: `https://github.com/shbhro/pgshape`
 - Issues / Design-Partner Feedback: Open a GitHub issue or contact **Muza** directly.
