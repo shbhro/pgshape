@@ -1,0 +1,47 @@
+services:
+  truth:
+    image: postgres:${PG_MAJOR:-18}-bookworm
+    ports:
+      - "54321:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: pgshape_bench
+    command:
+      - postgres
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_cache_size=4GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - max_wal_size=2GB
+    shm_size: "1gb"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d pgshape_bench -h 127.0.0.1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  shadow:
+    build:
+      context: .
+      dockerfile: Dockerfile.shadow
+      args:
+        PG_MAJOR: ${PG_MAJOR:-18}
+        HYPOPG_VERSION: "1.4.6"
+    ports:
+      - "54322:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: pgshape_bench
+    shm_size: "512mb"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d pgshape_bench -h 127.0.0.1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20

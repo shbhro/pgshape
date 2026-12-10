@@ -1,0 +1,70 @@
+ARG PG_MAJOR=18
+ARG HYPOPG_VERSION=1.4.6
+
+FROM postgres:${PG_MAJOR}-bookworm AS builder
+
+ARG PG_MAJOR=18
+ARG HYPOPG_VERSION=1.4.6
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    git \
+    ca-certificates \
+    postgresql-server-dev-${PG_MAJOR} \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build and install pg_regresql (tries standalone repo first, falls back to boringsql/regresql monorepo)
+RUN (GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/boringsql/pg_regresql.git /tmp/pg_regresql \
+    || (GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/boringsql/regresql.git /tmp/regresql \
+        && CONTROL_FILE="$(find /tmp/regresql -name 'pg_regresql.control' | head -n 1)" \
+        && test -n "$CONTROL_FILE" \
+        && EXT_DIR="$(dirname "$CONTROL_FILE")" \
+        && test -f "$EXT_DIR/Makefile" \
+        && rm -rf /tmp/pg_regresql \
+        && mv "$EXT_DIR" /tmp/pg_regresql \
+        && rm -rf /tmp/regresql)) \
+    && make -C /tmp/pg_regresql USE_PGXS=1 \
+    && make -C /tmp/pg_regresql USE_PGXS=1 install \
+    && rm -rf /tmp/pg_regresql
+
+# Build and install HypoPG pinned strictly to HYPOPG_VERSION
+RUN GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "${HYPOPG_VERSION}" https://github.com/HypoPG/hypopg.git /tmp/hypopg \
+    && make -C /tmp/hypopg USE_PGXS=1 \
+    && make -C /tmp/hypopg USE_PGXS=1 install \
+    && rm -rf /tmp/hypopg
+
+FROM postgres:${PG_MAJOR}-bookworm
+
+ARG PG_MAJOR=18
+ENV PG_MAJOR=${PG_MAJOR}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    postgresql-${PG_MAJOR}-pgvector \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /usr/lib/postgresql/${PG_MAJOR}/lib/pg_regresql.so /usr/lib/postgresql/${PG_MAJOR}/lib/
+COPY --from=builder /usr/lib/postgresql/${PG_MAJOR}/lib/hypopg.so /usr/lib/postgresql/${PG_MAJOR}/lib/
+COPY --from=builder /usr/share/postgresql/${PG_MAJOR}/extension/pg_regresql* /usr/share/postgresql/${PG_MAJOR}/extension/
+COPY --from=builder /usr/share/postgresql/${PG_MAJOR}/extension/hypopg* /usr/share/postgresql/${PG_MAJOR}/extension/
+
+RUN printf '%s\n' \
+    "session_preload_libraries = 'pg_regresql, hypopg'" \
+    "autovacuum = off" \
+    "track_counts = off" \
+    "fsync = off" \
+    "synchronous_commit = off" \
+    "full_page_writes = off" \
+    "jit = off" \
+    > "/usr/share/postgresql/${PG_MAJOR}/postgresql.conf.pgshape"
+
+RUN printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'set -euo pipefail' \
+    "CONF_INCLUDE=\"include = '/usr/share/postgresql/${PG_MAJOR}/postgresql.conf.pgshape'\"" \
+    'if [ -f "${PGDATA}/postgresql.conf" ] && ! grep -qxF "${CONF_INCLUDE}" "${PGDATA}/postgresql.conf"; then' \
+    '  printf '\''\n%s\n'\'' "${CONF_INCLUDE}" >> "${PGDATA}/postgresql.conf"' \
+    'fi' \
+    > /docker-entrypoint-initdb.d/00-pgshape-conf.sh \
+    && chmod +x /docker-entrypoint-initdb.d/00-pgshape-conf.sh
+
+CMD ["postgres", "-c", "session_preload_libraries=pg_regresql, hypopg", "-c", "autovacuum=off", "-c", "track_counts=off", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", "jit=off"]
