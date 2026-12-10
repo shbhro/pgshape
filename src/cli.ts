@@ -5,6 +5,7 @@ import { collectPgShape } from './collector';
 import { diffPrAgainstMain } from './diff';
 import { explainDualPass } from './explainer';
 import { extractQueriesFromSource, type ExtractedQuery } from './extractor';
+import { collectBaseAndPrQueriesFromGit, upsertStickyPrComment } from './git_diff';
 import { hydrateShadow } from './hydrator';
 import { runMcpStdioServer } from './mcp';
 import { formatPrCommentMarkdown } from './reporter';
@@ -190,6 +191,71 @@ async function cmdDiff(flags: Record<string, string | boolean>): Promise<void> {
   }
 }
 
+async function cmdPrCheck(flags: Record<string, string | boolean>): Promise<void> {
+  const url = requireStringFlag(flags, 'url');
+  const shapePath = requireStringFlag(flags, 'shape');
+  const baseRef = typeof flags['base-ref'] === 'string' ? flags['base-ref'] : 'origin/main';
+  const headRef = typeof flags['head-ref'] === 'string' ? flags['head-ref'] : 'HEAD';
+  const cwd = typeof flags.cwd === 'string' ? flags.cwd : process.cwd();
+  const commentOut = typeof flags['comment-out'] === 'string' ? flags['comment-out'] : undefined;
+  const jsonOut = typeof flags['json-out'] === 'string' ? flags['json-out'] : undefined;
+  const failOnCritical = Boolean(flags['fail-on-critical']);
+  const postComment = Boolean(flags['post-comment']);
+
+  const shape = JSON.parse(readFileSync(shapePath, 'utf8')) as PgShapeV1;
+  const { baseQueries, prQueries } = collectBaseAndPrQueriesFromGit({
+    cwd,
+    baseRef,
+    headRef,
+    shape,
+  });
+
+  const client = new Client({ connectionString: url });
+  await client.connect();
+  try {
+    const report = await diffPrAgainstMain(client, shape, baseQueries, prQueries);
+    const markdown = formatPrCommentMarkdown(report);
+    if (commentOut) {
+      writeFileSync(commentOut, markdown, 'utf8');
+    }
+    if (jsonOut) {
+      writeFileSync(jsonOut, JSON.stringify(report, null, 2), 'utf8');
+    }
+    console.log(markdown);
+
+    if (postComment) {
+      const token =
+        (typeof flags.token === 'string' ? flags.token : undefined) ?? process.env.GITHUB_TOKEN;
+      const repoSlug =
+        (typeof flags.repo === 'string' ? flags.repo : undefined) ?? process.env.GITHUB_REPOSITORY;
+      const prNumRaw =
+        (typeof flags['pr-number'] === 'string' ? flags['pr-number'] : undefined) ??
+        process.env.GITHUB_PR_NUMBER;
+
+      if (token && repoSlug && repoSlug.includes('/') && prNumRaw) {
+        const [owner, repo] = repoSlug.split('/', 2);
+        const prNumber = Number(prNumRaw);
+        if (Number.isInteger(prNumber) && prNumber > 0) {
+          const res = await upsertStickyPrComment({
+            owner,
+            repo,
+            prNumber,
+            token,
+            body: markdown,
+          });
+          console.log(`Sticky PR comment ${res.action} (id=${res.commentId})`);
+        }
+      }
+    }
+
+    if (failOnCritical && report.shouldFailCheck) {
+      process.exitCode = 1;
+    }
+  } finally {
+    await client.end();
+  }
+}
+
 async function cmdMcp(flags: Record<string, string | boolean>): Promise<void> {
   const url = requireStringFlag(flags, 'url');
   const shapePath = requireStringFlag(flags, 'shape');
@@ -224,12 +290,15 @@ async function main(): Promise<void> {
     case 'diff':
       await cmdDiff(flags);
       break;
+    case 'pr-check':
+      await cmdPrCheck(flags);
+      break;
     case 'mcp':
       await cmdMcp(flags);
       break;
     default:
       console.error(
-        'Usage: tsx src/cli.ts <collect|hydrate|explain|bench|diff|mcp> [--url ...] [--shape ...]'
+        'Usage: pgshape <collect|hydrate|explain|bench|diff|pr-check|mcp> [--url ...] [--shape ...]'
       );
       process.exitCode = 1;
   }
