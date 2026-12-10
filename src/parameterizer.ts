@@ -81,13 +81,17 @@ function resolvePgCastType(attr: AttributeStats, wrappedInTextFn: boolean): stri
   if (wrappedInTextFn) {
     return 'text';
   }
-  switch (attr.udt_name) {
+  const effectiveUdt =
+    attr.typtype === 'd' && attr.base_udt_name ? attr.base_udt_name : attr.udt_name;
+  switch (effectiveUdt) {
     case 'int8':
       return 'bigint';
     case 'int4':
       return 'integer';
     case 'int2':
       return 'smallint';
+    case 'oid':
+      return 'oid';
     case 'uuid':
       return 'uuid';
     case 'text':
@@ -97,10 +101,18 @@ function resolvePgCastType(attr: AttributeStats, wrappedInTextFn: boolean): stri
       return 'varchar';
     case 'numeric':
       return 'numeric';
+    case 'money':
+      return 'money';
     case 'float4':
       return 'real';
     case 'float8':
       return 'double precision';
+    case 'date':
+      return 'date';
+    case 'timestamp':
+      return 'timestamp';
+    case 'timestamptz':
+      return 'timestamptz';
     case 'inet':
       return 'inet';
     case 'cidr':

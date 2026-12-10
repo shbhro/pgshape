@@ -284,14 +284,14 @@ export async function verifyHypoPgFix(
 
   try {
     const createRes = await client.query<{ indexrelid: number | string; indexname: string }>(
-      'SELECT indexrelid, indexname FROM hypopg_create_index($1::text)',
+      'SELECT indexrelid, indexname FROM public.hypopg_create_index($1::text)',
       [candidateDdl]
     );
     const created = createRes.rows[0];
     if (created) {
       hypopgIndexName = created.indexname ?? null;
       const sizeRes = await client.query<{ size_bytes: number | string }>(
-        'SELECT hypopg_relation_size($1::oid)::bigint AS size_bytes',
+        'SELECT public.hypopg_relation_size($1::oid)::bigint AS size_bytes',
         [created.indexrelid]
       );
       const rawSize = sizeRes.rows[0]?.size_bytes;
@@ -302,7 +302,7 @@ export async function verifyHypoPgFix(
 
     after = (await explainDualPass(client, sql, shape, opts)).effective;
   } finally {
-    await client.query('SELECT hypopg_reset();');
+    await client.query('SELECT public.hypopg_reset();');
   }
 
   const rawAfterJson = JSON.stringify(after.rawPlan);

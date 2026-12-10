@@ -11,9 +11,13 @@ import {
   buildRestoreRelationStatsSql,
   formatPgArrayLiteral,
   hydrateShadow,
+  sanitizeDdlForShadow,
+  splitSqlStatements,
   stripUnsupportedExtensions,
   type PgNoticeClient,
 } from '../src/hydrator';
+import { parameterizeQuery } from '../src/parameterizer';
+import { verifyHypoPgFix } from '../src/explainer';
 import {
   PLANNER_GUC_KEYS,
   validatePgShape,
@@ -679,5 +683,545 @@ describe('Task 3: Shadow Hydrator (hydrator.ts)', () => {
     expect(report.hypopgHookSizeBytes).toBe(44957696);
     expect(report.hookOrderVerified).toBe(true);
     expect(noticesListeners).toHaveLength(0);
+  });
+
+  it('6. splitSqlStatements and sanitizeDdlForShadow handle pg_dump meta-commands, cloud DDL, dollar-quoted functions, schemas, CONCURRENTLY, and TABLESPACE', () => {
+    const ddl = `
+\\restrict AbCdEf123456
+SET statement_timeout = 0;
+SET transaction_timeout = 0;
+SET default_tablespace = '';
+SET default_tablespace = 'fast_ssd';
+SELECT pg_catalog.set_config('search_path', '', false);
+
+CREATE SCHEMA public;
+CREATE SCHEMA "public";
+CREATE EXTENSION IF NOT EXISTS plpgsql WITH SCHEMA pg_catalog;
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public;
+COMMENT ON EXTENSION pg_stat_statements IS 'track planning and execution statistics';
+CREATE EXTENSION IF NOT EXISTS timescaledb;
+CREATE EXTENSION IF NOT EXISTS ltree;
+
+CREATE TABLE public.orders (
+  id bigint PRIMARY KEY,
+  note text DEFAULT 'a;b''c;d'
+) TABLESPACE fast_ssd;
+
+ALTER TABLE public.orders OWNER TO rdsadmin;
+GRANT SELECT ON TABLE public.orders TO authenticated;
+REVOKE ALL ON TABLE public.orders FROM anon;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT SELECT ON TABLES TO authenticated;
+SET SESSION AUTHORIZATION postgres;
+SET ROLE supabase_admin;
+RESET ROLE;
+SECURITY LABEL FOR anon ON COLUMN public.orders.note IS 'MASKED';
+CREATE PUBLICATION supabase_realtime FOR ALL TABLES;
+ALTER PUBLICATION supabase_realtime ADD TABLE public.orders;
+CREATE SUBSCRIPTION sub_orders CONNECTION 'dbname=prod' PUBLICATION pub_orders;
+CREATE EVENT TRIGGER trg_ddl ON ddl_command_end EXECUTE FUNCTION public.noop();
+CREATE POLICY tenant_isolation ON public.orders USING (true);
+ALTER POLICY tenant_isolation ON public.orders USING (false);
+
+CREATE OR REPLACE FUNCTION public.touch_updated_at() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+  NEW.updated_at := now();
+  RETURN NEW;
+END;
+$fn$;
+
+CREATE UNIQUE INDEX CONCURRENTLY idx_orders_id ON public.orders (id) TABLESPACE fast_ssd;
+DROP INDEX CONCURRENTLY IF EXISTS public.idx_old;
+\\unrestrict AbCdEf123456
+`;
+
+    // Even if pg_stat_statements appears in pg_available_extensions, PRELOAD_EXCLUDED_EXTENSIONS must strip it
+    const available = new Set(['plpgsql', 'uuid-ossp', 'pg_stat_statements', 'ltree', 'vector']);
+    const result = sanitizeDdlForShadow(ddl, available);
+
+    expect(result.strippedExtensions).toEqual(['pg_stat_statements', 'timescaledb']);
+
+    const joined = result.statements.join('\n');
+    // Psql meta-commands stripped
+    expect(joined).not.toContain('\\restrict');
+    expect(joined).not.toContain('\\unrestrict');
+
+    // Cloud/role/RLS/pub-sub/event-trigger/PG17 transaction_timeout/non-empty tablespace/orphan extension comment stripped
+    expect(joined).not.toContain('OWNER TO rdsadmin');
+    expect(joined).not.toContain('GRANT SELECT');
+    expect(joined).not.toContain('REVOKE ALL');
+    expect(joined).not.toContain('ALTER DEFAULT PRIVILEGES');
+    expect(joined).not.toContain('SESSION AUTHORIZATION');
+    expect(joined).not.toContain('SET ROLE');
+    expect(joined).not.toContain('RESET ROLE');
+    expect(joined).not.toContain('SECURITY LABEL');
+    expect(joined).not.toContain('PUBLICATION');
+    expect(joined).not.toContain('SUBSCRIPTION');
+    expect(joined).not.toContain('EVENT TRIGGER');
+    expect(joined).not.toContain('POLICY');
+    expect(joined).not.toContain('transaction_timeout');
+    expect(joined).not.toContain("default_tablespace = 'fast_ssd'");
+    expect(joined).not.toContain('COMMENT ON EXTENSION pg_stat_statements');
+    expect(joined).not.toContain('timescaledb');
+
+    // Empty default_tablespace preserved
+    expect(joined).toContain("SET default_tablespace = ''");
+
+    // CREATE SCHEMA public / "public" rewritten to IF NOT EXISTS
+    expect(joined).toContain('CREATE SCHEMA IF NOT EXISTS public;');
+    expect(joined).toContain('CREATE SCHEMA IF NOT EXISTS "public";');
+
+    // Non-pg_* extension schema gets CREATE SCHEMA IF NOT EXISTS prepended; pg_catalog does NOT
+    const extSchemaIdx = result.statements.findIndex((s) =>
+      s.includes('CREATE SCHEMA IF NOT EXISTS extensions')
+    );
+    const uuidExtIdx = result.statements.findIndex((s) => s.includes('"uuid-ossp"'));
+    expect(extSchemaIdx).toBeGreaterThanOrEqual(0);
+    expect(uuidExtIdx).toBeGreaterThan(extSchemaIdx);
+    expect(joined).not.toContain('CREATE SCHEMA IF NOT EXISTS pg_catalog');
+
+    // Dollar-quoted function body with internal semicolons kept intact as a single statement
+    const fnStmts = result.statements.filter((s) => s.includes('CREATE OR REPLACE FUNCTION'));
+    expect(fnStmts).toHaveLength(1);
+    expect(fnStmts[0]).toContain('NEW.updated_at := now();');
+    expect(fnStmts[0]).toContain('RETURN NEW;');
+    expect(fnStmts[0]).toContain('$fn$;');
+
+    // CONCURRENTLY and TABLESPACE stripped cleanly
+    expect(joined).toContain('CREATE UNIQUE INDEX idx_orders_id ON public.orders (id)');
+    expect(joined).toContain('DROP INDEX IF EXISTS public.idx_old');
+    expect(joined).not.toContain('CONCURRENTLY');
+    expect(joined).not.toContain('TABLESPACE fast_ssd');
+
+    // Lexer splitSqlStatements respects nested block comments and escaped strings
+    const split = splitSqlStatements(
+      "/* outer /* inner ; */ still comment */ SELECT E'foo\\';bar'; -- line ; comment\nSELECT 2;"
+    );
+    expect(split).toHaveLength(2);
+    expect(split[0]).toContain("E'foo\\';bar'");
+    expect(split[1]).toContain('SELECT 2;');
+  });
+
+  it('7. buildRestoreRelationStatsSql and buildRestoreAttributeStatsSql clamp relallvisible/correlation, pass inherited, and support attnum::smallint', () => {
+    const clampedRel = buildRestoreRelationStatsSql({
+      schemaname: 'public',
+      relname: 'orders',
+      relpages: 100,
+      reltuples: 5000,
+      relallvisible: 250, // exceeds relpages!
+    });
+    expect(clampedRel.values).toEqual(['public', 'orders', 100, 5000, 100]);
+
+    const partAttr: AttributeStats = {
+      attname: 'event_type',
+      data_type: 'text',
+      udt_name: 'text',
+      typtype: 'b',
+      atttypmod: -1,
+      inherited: true,
+      attnum: 2,
+      scrub_tier: 'tier1_exact',
+      null_frac: 0,
+      avg_width: 10,
+      n_distinct: 5,
+      most_common_vals: ['click'],
+      most_common_freqs: [0.5],
+      histogram_bounds: null,
+      correlation: 1.45, // out of [-1, 1]
+      mcv_token_map_hint: { hot_top1: 'click', cold_synthetic: null, top1_freq: 0.5 },
+    };
+
+    const inheritedSql = buildRestoreAttributeStatsSql('app', 'events', partAttr);
+    expect(inheritedSql.text).toContain("'attname', $3::text");
+    expect(inheritedSql.text).toContain("'inherited', $4::boolean");
+    expect(inheritedSql.values[3]).toBe(true);
+    expect(inheritedSql.values[inheritedSql.values.length - 1]).toBe(1);
+
+    const exprIdxSql = buildRestoreAttributeStatsSql('public', 'idx_users_lower_email', partAttr, {
+      useAttnum: true,
+    });
+    expect(exprIdxSql.text).toContain("'attnum', $3::smallint");
+    expect(exprIdxSql.text).not.toContain("'attname'");
+    expect(exprIdxSql.values[2]).toBe(2);
+  });
+
+  it('8. hydrateShadow resets search_path, qualifies public.hypopg_*, handles partitions, schema drift, PG18 expr index gating, non-structural DDL warnings, and B-tree-safe verifyHookOrder', async () => {
+    const queries: Array<{ text: string; values?: unknown[] }> = [];
+
+    const makeMockClient = (serverVersionNum: number): PgNoticeClient => ({
+      async query<T = Record<string, unknown>>(text: string, values?: unknown[]): Promise<{ rows: T[] }> {
+        queries.push({ text, values });
+
+        if (text.includes("current_setting('server_version_num')")) {
+          return { rows: [{ server_version_num: serverVersionNum }] as unknown as T[] };
+        }
+        if (text.includes('pg_catalog.pg_available_extensions')) {
+          return { rows: [{ name: 'plpgsql' }, { name: 'vector' }, { name: 'pg_stat_statements' }] as unknown as T[] };
+        }
+        if (text.includes('CREATE TRIGGER broken_trg')) {
+          throw new Error('function missing_fn() does not exist');
+        }
+        // Introspection: relations & indexes
+        if (text.includes('pg_catalog.pg_class') && !text.includes('pg_catalog.pg_attribute')) {
+          return {
+            rows: [
+              { schemaname: 'public', relname: 'events_parent', relkind: 'p' },
+              { schemaname: 'public', relname: 'orders', relkind: 'r' },
+              { schemaname: 'public', relname: 'idx_orders_lower_code', relkind: 'i' },
+            ] as unknown as T[],
+          };
+        }
+        // Introspection: columns (note: dropped_col missing; short_code shrank to varchar(4) atttypmod=8; payload is jsonb; org_id is int8)
+        if (text.includes('pg_catalog.pg_attribute')) {
+          return {
+            rows: [
+              { schemaname: 'public', relname: 'events_parent', attname: 'kind', attnum: 1, udt_name: 'text', atttypmod: -1, attgenerated: '' },
+              { schemaname: 'public', relname: 'orders', attname: 'payload', attnum: 1, udt_name: 'jsonb', atttypmod: -1, attgenerated: '' },
+              { schemaname: 'public', relname: 'orders', attname: 'org_id', attnum: 2, udt_name: 'int8', atttypmod: -1, attgenerated: '' },
+              { schemaname: 'public', relname: 'orders', attname: 'short_code', attnum: 3, udt_name: 'varchar', atttypmod: 8, attgenerated: '' },
+            ] as unknown as T[],
+          };
+        }
+        if (text.includes('public.hypopg_create_index')) {
+          return { rows: [{ indexrelid: 17001 }] as unknown as T[] };
+        }
+        if (text.includes('public.hypopg_relation_size')) {
+          return { rows: [{ size_bytes: '2097152' }] as unknown as T[] };
+        }
+        return { rows: [] as unknown as T[] };
+      },
+    });
+
+    const shape: PgShapeV1 = {
+      version: '1.0',
+      captured_at: '2026-12-10T00:00:00Z',
+      pg_major_version: 18,
+      pg_server_version: '18.1',
+      planner_gucs: SAMPLE_GUCS,
+      warnings: [],
+      relations: [
+        {
+          schemaname: 'public',
+          relname: 'events_parent',
+          relkind: 'p',
+          relpages: 0,
+          reltuples: 5000000,
+          relallvisible: 0,
+          rls_enabled: false,
+          rls_blocked_stats: false,
+          extended_stats_present: [],
+          indexes: [],
+          attributes: [
+            {
+              attname: 'kind',
+              data_type: 'text',
+              udt_name: 'text',
+              typtype: 'b',
+              atttypmod: -1,
+              inherited: true,
+              scrub_tier: 'tier1_exact',
+              null_frac: 0,
+              avg_width: 8,
+              n_distinct: 4,
+              most_common_vals: ['click'],
+              most_common_freqs: [0.5],
+              histogram_bounds: null,
+              correlation: 0.1,
+              mcv_token_map_hint: { hot_top1: 'click', cold_synthetic: null, top1_freq: 0.5 },
+            },
+          ],
+        },
+        {
+          schemaname: 'public',
+          relname: 'dropped_table',
+          relkind: 'r',
+          relpages: 100,
+          reltuples: 50000,
+          relallvisible: 100,
+          rls_enabled: false,
+          rls_blocked_stats: false,
+          extended_stats_present: [],
+          indexes: [],
+          attributes: [],
+        },
+        {
+          schemaname: 'public',
+          relname: 'orders',
+          relkind: 'r',
+          relpages: 10000,
+          reltuples: 200000,
+          relallvisible: 12000, // will be clamped to 10000
+          rls_enabled: false,
+          rls_blocked_stats: false,
+          extended_stats_present: [],
+          indexes: [
+            {
+              indexname: 'idx_orders_lower_code',
+              relpages: 500,
+              reltuples: 200000,
+              relallvisible: 0,
+              indisunique: false,
+              indisprimary: false,
+              expression_attributes: [
+                {
+                  attname: 'lower',
+                  attnum: 1,
+                  data_type: 'text',
+                  udt_name: 'text',
+                  typtype: 'b',
+                  atttypmod: -1,
+                  scrub_tier: 'tier2_synthetic',
+                  null_frac: 0,
+                  avg_width: 12,
+                  n_distinct: -1,
+                  most_common_vals: ['tok_001'],
+                  most_common_freqs: [0.05],
+                  histogram_bounds: ['hb_001', 'hb_002'],
+                  correlation: 0.2,
+                  mcv_token_map_hint: { hot_top1: 'tok_001', cold_synthetic: 'cold_001', top1_freq: 0.05 },
+                },
+              ],
+            },
+          ],
+          attributes: [
+            {
+              attname: 'payload',
+              data_type: 'jsonb',
+              udt_name: 'jsonb',
+              typtype: 'b',
+              atttypmod: -1,
+              scrub_tier: 'tier3_dropped',
+              null_frac: 0,
+              avg_width: 64,
+              n_distinct: -0.9,
+              most_common_vals: null,
+              most_common_freqs: null,
+              histogram_bounds: null,
+              correlation: null,
+              mcv_token_map_hint: { hot_top1: null, cold_synthetic: null, top1_freq: 0 },
+            },
+            {
+              attname: 'org_id',
+              data_type: 'bigint',
+              udt_name: 'int8',
+              typtype: 'b',
+              atttypmod: -1,
+              scrub_tier: 'tier2_synthetic',
+              null_frac: 0,
+              avg_width: 8,
+              n_distinct: 500,
+              most_common_vals: ['1000001'],
+              most_common_freqs: [0.3],
+              histogram_bounds: ['2000001', '2000002'],
+              correlation: 0.5,
+              mcv_token_map_hint: { hot_top1: '1000001', cold_synthetic: '9000001', top1_freq: 0.3 },
+            },
+            {
+              attname: 'dropped_col',
+              data_type: 'text',
+              udt_name: 'text',
+              typtype: 'b',
+              atttypmod: -1,
+              scrub_tier: 'tier2_synthetic',
+              null_frac: 0,
+              avg_width: 12,
+              n_distinct: 10,
+              most_common_vals: ['abc'],
+              most_common_freqs: [0.1],
+              histogram_bounds: null,
+              correlation: 0,
+              mcv_token_map_hint: { hot_top1: 'abc', cold_synthetic: null, top1_freq: 0.1 },
+            },
+            {
+              attname: 'short_code',
+              data_type: 'character varying(16)',
+              udt_name: 'varchar',
+              typtype: 'b',
+              atttypmod: 20, // shrank to varchar(4) in shadow!
+              scrub_tier: 'tier2_synthetic',
+              null_frac: 0,
+              avg_width: 10,
+              n_distinct: 100,
+              most_common_vals: ['toolongtoken'],
+              most_common_freqs: [0.2],
+              histogram_bounds: ['aaaaaaaaaa', 'zzzzzzzzzz'],
+              correlation: 0.1,
+              mcv_token_map_hint: { hot_top1: 'toolongtoken', cold_synthetic: null, top1_freq: 0.2 },
+            },
+          ],
+        },
+      ],
+    };
+
+    const ddl = `
+      SELECT pg_catalog.set_config('search_path', '', false);
+      CREATE TABLE public.orders (payload jsonb, org_id bigint, short_code varchar(4));
+      CREATE TRIGGER broken_trg BEFORE INSERT ON public.orders FOR EACH ROW EXECUTE FUNCTION missing_fn();
+    `;
+
+    // Test on PG 18: expression index stats restored via attnum::smallint
+    const reportPg18 = await hydrateShadow(makeMockClient(180001), ddl, shape, { verifyHookOrder: true });
+
+    expect(queries.some((q) => q.text === 'SET search_path TO public, "$user";')).toBe(true);
+    expect(queries.some((q) => q.text.includes('CREATE EXTENSION IF NOT EXISTS pg_regresql WITH SCHEMA public;'))).toBe(true);
+    expect(queries.some((q) => q.text.includes('CREATE EXTENSION IF NOT EXISTS hypopg WITH SCHEMA public;'))).toBe(true);
+
+    // Non-structural trigger error caught into ddlWarnings without aborting hydration
+    expect(reportPg18.ddlWarnings.some((w) => w.includes('missing_fn'))).toBe(true);
+
+    // Partitioned parent events_parent skipped pg_restore_relation_stats, only orders restored
+    const relStatCalls = queries.filter((q) => q.text.includes('pg_restore_relation_stats'));
+    expect(relStatCalls.some((q) => q.values?.[1] === 'events_parent')).toBe(false);
+    expect(relStatCalls.some((q) => q.values?.[1] === 'orders' && q.values?.[4] === 10000)).toBe(true);
+    expect(reportPg18.relationsRestored).toBe(1);
+
+    // Partitioned parent attribute restored with inherited=true
+    const attrCalls = queries.filter((q) => q.text.includes('pg_restore_attribute_stats'));
+    expect(attrCalls.some((q) => q.values?.[1] === 'events_parent' && q.values?.[3] === true)).toBe(true);
+
+    // Schema drift skipped dropped_table & dropped_col, degraded short_code to scalar-only (no MCV/histogram)
+    expect(reportPg18.skippedDrift.some((s) => s.includes('dropped_table'))).toBe(true);
+    expect(reportPg18.skippedDrift.some((s) => s.includes('dropped_col'))).toBe(true);
+    expect(reportPg18.skippedDrift.some((s) => s.includes('short_code'))).toBe(true);
+    const shortCodeCall = attrCalls.find((q) => q.values?.[2] === 'short_code');
+    expect(shortCodeCall).toBeDefined();
+    expect(shortCodeCall!.text).not.toContain('most_common_vals');
+    expect(shortCodeCall!.text).not.toContain('histogram_bounds');
+
+    // Expression index restored with attnum::smallint on PG 18
+    const exprCall18 = attrCalls.find((q) => q.values?.[1] === 'idx_orders_lower_code');
+    expect(exprCall18).toBeDefined();
+    expect(exprCall18!.text).toContain("'attnum', $3::smallint");
+
+    // Smart verifyHookOrder skipped partitioned parent AND skipped jsonb col 1 (payload) to pick int8 col 2 (org_id)
+    const hypoCreateCall = queries.find((q) => q.text.includes('public.hypopg_create_index'));
+    expect(hypoCreateCall).toBeDefined();
+    expect(String(hypoCreateCall!.values?.[0])).toContain('"orders" ("org_id")');
+    expect(queries.some((q) => q.text.includes('public.hypopg_relation_size'))).toBe(true);
+    expect(queries.some((q) => q.text.includes('public.hypopg_reset'))).toBe(true);
+    expect(reportPg18.hookOrderVerified).toBe(true);
+
+    // Test on PG 17: expression index attnum restoration MUST be skipped
+    queries.length = 0;
+    await hydrateShadow(makeMockClient(170004), ddl, shape, { verifyHookOrder: false });
+    const exprCall17 = queries.find(
+      (q) => q.text.includes('pg_restore_attribute_stats') && q.values?.[1] === 'idx_orders_lower_code'
+    );
+    expect(exprCall17).toBeUndefined();
+  });
+
+  it('9. parameterizer resolves domain base_udt_name in cast type and explainer qualifies public.hypopg_*', async () => {
+    const domainShape: PgShapeV1 = {
+      version: '1.0',
+      captured_at: '2026-12-10T00:00:00Z',
+      pg_major_version: 18,
+      pg_server_version: '18.1',
+      planner_gucs: SAMPLE_GUCS,
+      warnings: [],
+      relations: [
+        {
+          schemaname: 'public',
+          relname: 'accounts',
+          relpages: 1000,
+          reltuples: 100000,
+          relallvisible: 1000,
+          rls_enabled: false,
+          rls_blocked_stats: false,
+          extended_stats_present: [],
+          indexes: [],
+          attributes: [
+            {
+              attname: 'email',
+              data_type: 'email_domain',
+              udt_name: 'email_domain',
+              typtype: 'd',
+              base_udt_name: 'text',
+              base_typtype: 'b',
+              atttypmod: -1,
+              scrub_tier: 'tier2_synthetic',
+              null_frac: 0,
+              avg_width: 24,
+              n_distinct: -1,
+              most_common_vals: ['__pgshape_mcv_001'],
+              most_common_freqs: [0.1],
+              histogram_bounds: ['__pgshape_hb_001', '__pgshape_hb_002'],
+              correlation: 0,
+              mcv_token_map_hint: { hot_top1: '__pgshape_mcv_001', cold_synthetic: '__pgshape_cold_001', top1_freq: 0.1 },
+            },
+            {
+              attname: 'age_pos',
+              data_type: 'pos_int',
+              udt_name: 'pos_int',
+              typtype: 'd',
+              base_udt_name: 'int4',
+              base_typtype: 'b',
+              atttypmod: -1,
+              scrub_tier: 'tier2_synthetic',
+              null_frac: 0,
+              avg_width: 4,
+              n_distinct: 80,
+              most_common_vals: ['100001'],
+              most_common_freqs: [0.08],
+              histogram_bounds: ['200001', '200002'],
+              correlation: 0,
+              mcv_token_map_hint: { hot_top1: '100001', cold_synthetic: '900001', top1_freq: 0.08 },
+            },
+          ],
+        },
+      ],
+    };
+
+    const param = parameterizeQuery(
+      "SELECT * FROM accounts WHERE email = 'alice@example.com' AND age_pos = 30",
+      domainShape
+    );
+    expect(param.pass1Sql).toContain('email = $1::text');
+    expect(param.pass1Sql).toContain('age_pos = $2::integer');
+    expect(param.pass2ParamTypes).toEqual(['text', 'integer']);
+
+    const executed: string[] = [];
+    const mockExplainClient: PgQueryClient = {
+      async query<T = Record<string, unknown>>(text: string): Promise<{ rows: T[] }> {
+        executed.push(text);
+        if (text.includes('hypopg_create_index')) {
+          return { rows: [{ indexrelid: 19001, indexname: '<19001>btree_accounts_email' }] as unknown as T[] };
+        }
+        if (text.includes('hypopg_relation_size')) {
+          return { rows: [{ size_bytes: '1048576' }] as unknown as T[] };
+        }
+        if (text.startsWith('EXPLAIN')) {
+          return {
+            rows: [
+              {
+                'QUERY PLAN': [
+                  {
+                    Plan: {
+                      'Node Type': 'Seq Scan',
+                      'Relation Name': 'accounts',
+                      'Startup Cost': 0,
+                      'Total Cost': 1500,
+                      'Plan Rows': 10,
+                    },
+                  },
+                ],
+              },
+            ] as unknown as T[],
+          };
+        }
+        return { rows: [] as unknown as T[] };
+      },
+    };
+
+    await verifyHypoPgFix(
+      mockExplainClient,
+      "SELECT * FROM accounts WHERE email = 'alice@example.com'",
+      'CREATE INDEX ON public.accounts (email)',
+      domainShape
+    );
+
+    expect(executed.some((q) => q.includes('public.hypopg_create_index'))).toBe(true);
+    expect(executed.some((q) => q.includes('public.hypopg_relation_size'))).toBe(true);
+    expect(executed.some((q) => q.includes('public.hypopg_reset'))).toBe(true);
   });
 });
