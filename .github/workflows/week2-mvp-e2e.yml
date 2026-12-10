@@ -117,8 +117,18 @@ jobs:
                 --shape out.pgshape \
             > mcp_out.jsonl
           cat mcp_out.jsonl
-          grep -q '"verified": true' mcp_out.jsonl
-          grep -q 'CREATE INDEX CONCURRENTLY' mcp_out.jsonl
+          node -e '
+            const fs = require("fs");
+            const lines = fs.readFileSync("mcp_out.jsonl", "utf8").trim().split("\n").map(l => JSON.parse(l));
+            if (lines.length !== 3) throw new Error("Expected 3 JSON-RPC responses, got " + lines.length);
+            const exp = JSON.parse(lines[1].result.content[0].text);
+            const fix = JSON.parse(lines[2].result.content[0].text);
+            if (exp.pass1.primaryScanClass !== "SEQ_SCAN") throw new Error("Expected SEQ_SCAN from explain_query");
+            if (!fix.verified || !fix.ddl.includes("CREATE INDEX CONCURRENTLY") || fix.costReductionPct < 99) {
+              throw new Error("Unexpected suggest_verified_index result: " + JSON.stringify(fix));
+            }
+            console.log("MCP_SMOKE_PASSED", fix);
+          '
 
       - name: Publish sample PR comment to workflow summary
         if: always()
